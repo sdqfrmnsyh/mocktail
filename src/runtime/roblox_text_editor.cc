@@ -15,6 +15,7 @@ namespace {
 
 constexpr std::size_t kMaximumTextBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaximumPendingNativeEchoes = 16;
+constexpr std::size_t kMaximumGraphemeWindowBytes = 128;
 constexpr uint32_t kShortcutSelectAll = 1U << 0U;
 constexpr uint32_t kShortcutCopy = 1U << 1U;
 constexpr uint32_t kShortcutPaste = 1U << 2U;
@@ -74,6 +75,101 @@ Utf8Layout Layout(const std::string& text) {
   return layout;
 }
 
+// Returns the byte offset of the grapheme-cluster boundary immediately
+// before `pos` (i.e. the position a Backspace at `pos` should delete to, or
+// the position Left-arrow at `pos` should move the cursor to).
+//
+// Walks a bounded window of codepoints ending at `pos` and returns the last
+// grapheme break inside that window. Almost all clusters are < 32 bytes
+// (one base character plus optional combining marks or a small emoji ZWJ
+// sequence), so the window covers them entirely. Only for pathological input
+// (a megabyte of combining marks) does it fall back to a full Layout scan.
+// This is the same worst case as the old code, but the common case no
+// longer allocates the boundary vector at all.
+std::size_t PreviousGraphemeBoundary(const std::string& text, std::size_t pos) {
+  if (pos == 0) {
+    return 0;
+  }
+  std::size_t scan_start = pos > kMaximumGraphemeWindowBytes
+                               ? pos - kMaximumGraphemeWindowBytes
+                               : 0;
+  // Back up to a UTF-8 lead byte so the first decode starts on a codepoint.
+  while (scan_start < pos &&
+         (static_cast<unsigned char>(text[scan_start]) & 0xc0U) == 0x80U) {
+    ++scan_start;
+  }
+  utf8proc_int32_t previous = 0;
+  utf8proc_int32_t break_state = 0;
+  bool have_previous = false;
+  std::size_t offset = scan_start;
+  std::size_t last_break = pos;
+  while (offset < pos) {
+    utf8proc_int32_t codepoint = 0;
+    const utf8proc_ssize_t count = utf8proc_iterate(
+        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
+        static_cast<utf8proc_ssize_t>(pos - offset), &codepoint);
+    if (count <= 0) {
+      return pos;
+    }
+    if (have_previous &&
+        utf8proc_grapheme_break_stateful(previous, codepoint, &break_state)) {
+      last_break = offset;
+    }
+    previous = codepoint;
+    have_previous = true;
+    offset += static_cast<std::size_t>(count);
+  }
+  if (last_break != pos) {
+    return last_break;
+  }
+  if (scan_start == 0) {
+    // No grapheme break inside [0, pos): the entire prefix is one cluster.
+    return 0;
+  }
+  // Cluster extends past the window; fall back to a full scan.
+  const Utf8Layout layout = Layout(text);
+  if (!layout.valid) {
+    return pos;
+  }
+  const auto it = std::lower_bound(layout.grapheme_boundaries.begin(),
+                                   layout.grapheme_boundaries.end(), pos);
+  if (it == layout.grapheme_boundaries.begin()) {
+    return pos;
+  }
+  return *(it - 1);
+}
+
+// Returns the byte offset of the next grapheme-cluster boundary strictly
+// after `pos` (position Delete at `pos` should remove to, or Right-arrow
+// should move to). At most one cluster is decoded before returning.
+std::size_t NextGraphemeBoundary(const std::string& text, std::size_t pos) {
+  if (pos >= text.size()) {
+    return text.size();
+  }
+  utf8proc_int32_t previous = 0;
+  utf8proc_int32_t break_state = 0;
+  bool have_previous = false;
+  std::size_t offset = pos;
+  while (offset < text.size()) {
+    utf8proc_int32_t codepoint = 0;
+    const utf8proc_ssize_t count = utf8proc_iterate(
+        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
+        static_cast<utf8proc_ssize_t>(text.size() - offset), &codepoint);
+    if (count <= 0) {
+      return offset;
+    }
+    const std::size_t codepoint_start = offset;
+    offset += static_cast<std::size_t>(count);
+    if (have_previous &&
+        utf8proc_grapheme_break_stateful(previous, codepoint, &break_state)) {
+      return codepoint_start;
+    }
+    previous = codepoint;
+    have_previous = true;
+  }
+  return text.size();
+}
+
 int32_t Utf16Cursor(const std::string& text, std::size_t byte_offset) {
   std::size_t offset = 0;
   int32_t units = 0;
@@ -89,6 +185,67 @@ int32_t Utf16Cursor(const std::string& text, std::size_t byte_offset) {
     offset += static_cast<std::size_t>(count);
   }
   return units;
+}
+
+struct SelectionScan {
+  int32_t cursor_utf16 = 0;
+  int32_t selection_begin_utf16 = 0;
+  int32_t selection_end_utf16 = 0;
+};
+
+// One-pass version of three separate Utf8Cursor() calls. Since begin <= cursor
+// <= end is invariant under the editor (the anchor is always one of the two
+// selection endpoints), the three thresholds can be recorded during a single
+// decode pass. Returns early once all three are recorded.
+SelectionScan ComputeSelectionUtf16(const std::string& text,
+                                    std::size_t cursor_byte,
+                                    std::size_t selection_begin_byte,
+                                    std::size_t selection_end_byte) {
+  SelectionScan result;
+  bool cursor_done = false;
+  bool begin_done = false;
+  bool end_done = false;
+  if (cursor_byte == 0) {
+    result.cursor_utf16 = 0;
+    cursor_done = true;
+  }
+  if (selection_begin_byte == 0) {
+    result.selection_begin_utf16 = 0;
+    begin_done = true;
+  }
+  if (selection_end_byte == 0) {
+    result.selection_end_utf16 = 0;
+    end_done = true;
+  }
+  std::size_t offset = 0;
+  int32_t units = 0;
+  while (offset < text.size() && !(cursor_done && begin_done && end_done)) {
+    utf8proc_int32_t codepoint = 0;
+    const utf8proc_ssize_t count = utf8proc_iterate(
+        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
+        static_cast<utf8proc_ssize_t>(text.size() - offset), &codepoint);
+    if (count <= 0) {
+      break;
+    }
+    offset += static_cast<std::size_t>(count);
+    units += codepoint > 0xffff ? 2 : 1;
+    if (!cursor_done && offset >= cursor_byte) {
+      result.cursor_utf16 = units;
+      cursor_done = true;
+    }
+    if (!begin_done && offset >= selection_begin_byte) {
+      result.selection_begin_utf16 = units;
+      begin_done = true;
+    }
+    if (!end_done && offset >= selection_end_byte) {
+      result.selection_end_utf16 = units;
+      end_done = true;
+    }
+  }
+  if (!cursor_done) result.cursor_utf16 = units;
+  if (!begin_done) result.selection_begin_utf16 = units;
+  if (!end_done) result.selection_end_utf16 = units;
+  return result;
 }
 
 std::size_t Utf8CharacterByteOffset(const std::string& text,
@@ -396,45 +553,38 @@ RobloxTextEditResult RobloxTextEditor::HandleKey(
     return CopySelectionLocked(true);
   }
 
-  const Utf8Layout layout = Layout(text_);
-  const auto current =
-      std::lower_bound(layout.grapheme_boundaries.begin(),
-                       layout.grapheme_boundaries.end(), cursor_byte_);
   if (scancode == SDL_SCANCODE_BACKSPACE) {
     if (HasSelectionLocked()) {
       return ReplaceLocked(SelectionBeginLocked(), SelectionEndLocked(), "");
     }
-    if (current == layout.grapheme_boundaries.begin()) {
+    const std::size_t previous = PreviousGraphemeBoundary(text_, cursor_byte_);
+    if (previous == cursor_byte_) {
       return Result(true, false, false);
     }
-    return ReplaceLocked(*(current - 1), cursor_byte_, "");
+    return ReplaceLocked(previous, cursor_byte_, "");
   }
   if (scancode == SDL_SCANCODE_DELETE) {
     if (HasSelectionLocked()) {
       return ReplaceLocked(SelectionBeginLocked(), SelectionEndLocked(), "");
     }
-    if (current == layout.grapheme_boundaries.end() ||
-        current + 1 == layout.grapheme_boundaries.end()) {
+    const std::size_t next = NextGraphemeBoundary(text_, cursor_byte_);
+    if (next == cursor_byte_) {
       return Result(true, false, false);
     }
-    return ReplaceLocked(cursor_byte_, *(current + 1), "");
+    return ReplaceLocked(cursor_byte_, next, "");
   }
   if (scancode == SDL_SCANCODE_LEFT) {
     if (HasSelectionLocked() && !shift_pressed) {
       return MoveCursorLocked(SelectionBeginLocked(), false);
     }
-    return MoveCursorLocked(current == layout.grapheme_boundaries.begin()
-                                ? cursor_byte_
-                                : *(current - 1),
+    return MoveCursorLocked(PreviousGraphemeBoundary(text_, cursor_byte_),
                             shift_pressed);
   }
   if (scancode == SDL_SCANCODE_RIGHT) {
     if (HasSelectionLocked() && !shift_pressed) {
       return MoveCursorLocked(SelectionEndLocked(), false);
     }
-    return MoveCursorLocked(current + 1 == layout.grapheme_boundaries.end()
-                                ? cursor_byte_
-                                : *(current + 1),
+    return MoveCursorLocked(NextGraphemeBoundary(text_, cursor_byte_),
                             shift_pressed);
   }
   if (scancode == SDL_SCANCODE_HOME) {
@@ -762,10 +912,23 @@ void RobloxTextEditor::PublishDisplayLocked(RobloxTextDisplayEvent event) {
 }
 
 void RobloxTextEditor::UpdateSelectionSnapshotLocked() {
-  snapshot_.cursor_utf16 = Utf16Cursor(text_, cursor_byte_);
-  snapshot_.selection_begin_utf16 =
-      Utf16Cursor(text_, SelectionBeginLocked());
-  snapshot_.selection_end_utf16 = Utf16Cursor(text_, SelectionEndLocked());
+  const std::size_t begin = SelectionBeginLocked();
+  const std::size_t end = SelectionEndLocked();
+  if (begin == end) {
+    // No selection: all three fields share the same value, so a single
+    // scan is enough. This covers the common case of typing continuously
+    // where the anchor follows the cursor with every replacement.
+    const int32_t units = Utf16Cursor(text_, cursor_byte_);
+    snapshot_.cursor_utf16 = units;
+    snapshot_.selection_begin_utf16 = units;
+    snapshot_.selection_end_utf16 = units;
+    return;
+  }
+  const SelectionScan scan =
+      ComputeSelectionUtf16(text_, cursor_byte_, begin, end);
+  snapshot_.cursor_utf16 = scan.cursor_utf16;
+  snapshot_.selection_begin_utf16 = scan.selection_begin_utf16;
+  snapshot_.selection_end_utf16 = scan.selection_end_utf16;
 }
 
 std::size_t RobloxTextEditor::SelectionBeginLocked() const {

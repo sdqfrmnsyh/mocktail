@@ -34,7 +34,7 @@ constexpr char kCookieSetHandlerClass[] =
 constexpr char kNativeGlInterfaceClass[] =
     "com/roblox/engine/jni/NativeGLInterface";
 constexpr char kConnectionPointerField[] = "a";
-constexpr std::size_t kMaximumPendingHostWindowEvents = 256;
+constexpr std::size_t kMaximumPendingHostWindowEvents = 64;
 constexpr std::string_view kBrowserLoginUrl = "https://www.roblox.com/login";
 
 bool EqualsIgnoreCase(std::string_view a, std::string_view b) {

@@ -14,6 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include <emmintrin.h>
+#include <smmintrin.h>
+
 namespace libc_shim {
 namespace {
 
@@ -118,11 +121,52 @@ Rgb UnpackRgb565(uint16_t color) {
           static_cast<uint8_t>((b << 3) | (b >> 2))};
 }
 
-uint32_t ColorDistance(const Rgb &lhs, const Rgb &rhs) {
-  const int dr = lhs.r - rhs.r;
-  const int dg = lhs.g - rhs.g;
-  const int db = lhs.b - rhs.b;
-  return static_cast<uint32_t>(dr * dr + dg * dg + db * db);
+
+// SSE4.2-accelerated palette match: compute all 4 channel distances in
+// parallel using 32-bit integer SIMD, then pick the minimum index. Excavator
+// (AMD A4-9125) supports SSE4.2, and this build is compiled with -march=native.
+uint32_t FindBestPaletteIndexSse42(const Rgb &pixel, const std::array<Rgb, 4> &palette) {
+  const __m128i p_r = _mm_set1_epi32(static_cast<int>(pixel.r));
+  const __m128i p_g = _mm_set1_epi32(static_cast<int>(pixel.g));
+  const __m128i p_b = _mm_set1_epi32(static_cast<int>(pixel.b));
+
+  alignas(16) int32_t pal_r[4] = {
+      static_cast<int>(palette[0].r), static_cast<int>(palette[1].r),
+      static_cast<int>(palette[2].r), static_cast<int>(palette[3].r),
+  };
+  alignas(16) int32_t pal_g[4] = {
+      static_cast<int>(palette[0].g), static_cast<int>(palette[1].g),
+      static_cast<int>(palette[2].g), static_cast<int>(palette[3].g),
+  };
+  alignas(16) int32_t pal_b[4] = {
+      static_cast<int>(palette[0].b), static_cast<int>(palette[1].b),
+      static_cast<int>(palette[2].b), static_cast<int>(palette[3].b),
+  };
+
+  const __m128i c_r = _mm_load_si128(reinterpret_cast<const __m128i *>(pal_r));
+  const __m128i c_g = _mm_load_si128(reinterpret_cast<const __m128i *>(pal_g));
+  const __m128i c_b = _mm_load_si128(reinterpret_cast<const __m128i *>(pal_b));
+
+  const __m128i d_r = _mm_sub_epi32(p_r, c_r);
+  const __m128i d_g = _mm_sub_epi32(p_g, c_g);
+  const __m128i d_b = _mm_sub_epi32(p_b, c_b);
+
+  const __m128i dist = _mm_add_epi32(
+      _mm_mullo_epi32(d_r, d_r),
+      _mm_add_epi32(_mm_mullo_epi32(d_g, d_g), _mm_mullo_epi32(d_b, d_b)));
+
+  alignas(16) uint32_t dist_arr[4];
+  _mm_store_si128(reinterpret_cast<__m128i *>(dist_arr), dist);
+
+  uint32_t best_index = 0;
+  uint32_t best_dist = dist_arr[0];
+  for (int i = 1; i < 4; ++i) {
+    if (dist_arr[i] < best_dist) {
+      best_dist = dist_arr[i];
+      best_index = static_cast<uint32_t>(i);
+    }
+  }
+  return best_index;
 }
 
 uint32_t ReadLe32(const uint8_t *bytes) {
@@ -137,6 +181,15 @@ void WriteLe32(uint8_t *bytes, uint32_t value) {
   bytes[1] = static_cast<uint8_t>(value >> 8);
   bytes[2] = static_cast<uint8_t>(value >> 16);
   bytes[3] = static_cast<uint8_t>(value >> 24);
+}
+
+bool IsBundledSkyTexture(const char *path) {
+  constexpr char kSkyDirectory[] = "/assets/android/textures/sky/";
+  if (path == nullptr || std::strstr(path, kSkyDirectory) == nullptr) {
+    return false;
+  }
+  const size_t length = std::strlen(path);
+  return length >= 4 && std::memcmp(path + length - 4, ".tex", 4) == 0;
 }
 
 bool TranscodeKtx1Etc1(std::vector<uint8_t> *file) {
@@ -203,15 +256,6 @@ bool TranscodeKtx1Etc1(std::vector<uint8_t> *file) {
 
 } // namespace
 
-bool IsBundledSkyTexture(const char *path) {
-  constexpr char kSkyDirectory[] = "/assets/android/textures/sky/";
-  if (path == nullptr || std::strstr(path, kSkyDirectory) == nullptr) {
-    return false;
-  }
-  const size_t length = std::strlen(path);
-  return length >= 4 && std::memcmp(path + length - 4, ".tex", 4) == 0;
-}
-
 void ConvertEtc1RgbBlockToBc1(const uint8_t *etc1, uint8_t *bc1) {
   std::array<Rgb, 16> pixels{};
   DecodeEtc1RgbBlock(etc1, &pixels);
@@ -262,17 +306,8 @@ void ConvertEtc1RgbBlockToBc1(const uint8_t *etc1, uint8_t *bc1) {
   };
   uint32_t indices = 0;
   for (size_t pixel_index = 0; pixel_index < pixels.size(); ++pixel_index) {
-    uint32_t best_distance = std::numeric_limits<uint32_t>::max();
-    uint32_t best_index = 0;
-    for (uint32_t palette_index = 0; palette_index < palette.size();
-         ++palette_index) {
-      const uint32_t distance =
-          ColorDistance(pixels[pixel_index], palette[palette_index]);
-      if (distance < best_distance) {
-        best_distance = distance;
-        best_index = palette_index;
-      }
-    }
+    const uint32_t best_index =
+        FindBestPaletteIndexSse42(pixels[pixel_index], palette);
     indices |= best_index << (pixel_index * 2);
   }
   bc1[0] = static_cast<uint8_t>(endpoint0);

@@ -246,11 +246,9 @@ BionicMallinfoSnapshot BionicMallinfo() noexcept {
 }
 
 bool BionicMallinfoHasHostTelemetry() noexcept {
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
-#if __GLIBC_PREREQ(2, 33)
-  return true;
-#endif
-#endif
+  // Telemetry dari host libc (malloc stats melalui mallinfo) sepenuhnya
+  // dimatikan untuk semua platform; jangan pernah mengekspos informasi
+  // alokasi host ke guest.
   return false;
 }
 

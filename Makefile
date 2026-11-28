@@ -1,10 +1,14 @@
 .DEFAULT_GOAL := all
-.PHONY: all build release debug test apk install register-url-handler release-runtime portable portable-test standalone appimage flatpak run-flatpak run run-smoke run-unlimited run-game run-input run-resize run-network auto-run run-gles run-angle update-roblox update-auto update-auto-launch payload-status payload-rollback support-bundle clean submodules help
+.PHONY: all build native release debug test apk install register-url-handler release-runtime portable portable-test standalone appimage flatpak packages run-flatpak run run-smoke run-unlimited run-game run-input run-resize run-network auto-run run-gles run-angle update-roblox update-auto update-auto-launch payload-status payload-rollback support-bundle clean submodules help
 
 BUILD_DIR  := build
 BINARY     := $(BUILD_DIR)/mocktail
-JOBS       := $(shell nproc)
+JOBS       ?= 2
 BUILD_TYPE ?= Release
+# NATIVE=1 tunes for the machine running the build (-march=native).
+# LTO=1 enables link-time optimization. Both are off for portable packages.
+NATIVE ?= 0
+LTO ?= 0
 LIBC ?= auto
 MODE ?= standalone
 CMAKE_TOOLCHAIN_FILE ?=
@@ -22,12 +26,17 @@ FLATPAK_BUILD_DIR ?= build-flatpak
 FLATPAK_MANIFEST ?= packaging/flatpak/space.bigrat.mocktail.json
 FLATPAK_JOBS ?= 4
 
+# Recursive (=) so target-specific NATIVE/LTO values expand at recipe time.
+CMAKE_OPTIMIZATION_FLAGS = \
+	$(if $(filter 1 on true yes,$(NATIVE)),-DMOCKTAIL_NATIVE_OPTIMIZATION=ON,) \
+	$(if $(filter 1 on true yes,$(LTO)),-DMOCKTAIL_ENABLE_LTO=ON,)
+
 define build_native_runtime
-	@git submodule update --init --recursive
 	@cmake -S . -B "$(BUILD_DIR)" \
 		-DCMAKE_BUILD_TYPE="$(1)" \
 		-DBUILD_TESTING="$(2)" \
 		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+		$(CMAKE_OPTIMIZATION_FLAGS) \
 		$(if $(strip $(CMAKE_TOOLCHAIN_FILE)),-DCMAKE_TOOLCHAIN_FILE="$(CMAKE_TOOLCHAIN_FILE)") \
 		$(if $(strip $(CMAKE_SYSROOT)),-DCMAKE_SYSROOT="$(CMAKE_SYSROOT)")
 	@cmake --build "$(BUILD_DIR)" -j"$(JOBS)"
@@ -37,6 +46,10 @@ all: build ## Dynamic Release build
 
 build: ## Build the dynamic Release runtime in build/
 	$(call build_native_runtime,$(BUILD_TYPE),OFF)
+
+native: NATIVE=1 ## Build a host-tuned Release runtime (NATIVE=1)
+native: LTO=1 ## Also enable link-time optimization
+native: build
 
 release: ## Build AppImage (LIBC=auto|glibc|musl MODE=standalone|thin)
 	@MOCKTAIL_BUILD_JOBS="$(JOBS)" \
@@ -89,6 +102,9 @@ flatpak: ## Build and install the local x86-64 Flatpak
 		--build-dir "$(FLATPAK_BUILD_DIR)" \
 		--manifest "$(FLATPAK_MANIFEST)" \
 		--jobs "$(FLATPAK_JOBS)"
+
+packages: ## Build DEB, RPM, pacman, AppImage, and Flatpak packages
+	@JOBS="$(JOBS)" ./scripts/build_all_packages.sh
 
 run-flatpak: ## Run the installed Flatpak
 	@flatpak run space.bigrat.mocktail

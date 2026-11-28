@@ -13,33 +13,37 @@ namespace runtime {
 namespace {
 
 constexpr std::uint64_t kMebibyte = 1024U * 1024U;
-// Below this the guest default is already a reasonable share of the host.
 constexpr std::uint64_t kMinimumHostMemoryBytes = 4096U * kMebibyte;
-constexpr std::uint64_t kMinimumBudgetBytes = 256U * kMebibyte;
-constexpr std::uint64_t kMaximumBudgetBytes = 1536U * kMebibyte;
+constexpr std::uint64_t kMinimumBudgetBytes = 8U * kMebibyte;
+constexpr std::uint64_t kMaximumBudgetBytes = 16U * kMebibyte;
 constexpr std::string_view kVideoMemoryOverride =
     "FIntRenderForceVideoMemorySize";
 
 }  // namespace
 
 std::uint64_t DetectHostMemoryBytes() {
-  std::ifstream input("/proc/meminfo");
-  std::string key;
-  while (input >> key) {
-    if (key != "MemTotal:") {
-      input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-      continue;
+  // MemTotal is fixed after boot. The guest device profile and the texture
+  // budget both query it during startup, so read /proc/meminfo once.
+  static const std::uint64_t cached = [] {
+    std::ifstream input("/proc/meminfo");
+    std::string key;
+    while (input >> key) {
+      if (key != "MemTotal:") {
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        continue;
+      }
+      std::uint64_t kibibytes = 0;
+      if (!(input >> kibibytes)) {
+        break;
+      }
+      if (kibibytes > std::numeric_limits<std::uint64_t>::max() / 1024U) {
+        break;
+      }
+      return kibibytes * 1024U;
     }
-    std::uint64_t kibibytes = 0;
-    if (!(input >> kibibytes)) {
-      break;
-    }
-    if (kibibytes > std::numeric_limits<std::uint64_t>::max() / 1024U) {
-      break;
-    }
-    return kibibytes * 1024U;
-  }
-  return 0;
+    return static_cast<std::uint64_t>(0);
+  }();
+  return cached;
 }
 
 std::uint64_t CalculateTextureMemoryBudgetBytes(
@@ -47,7 +51,7 @@ std::uint64_t CalculateTextureMemoryBudgetBytes(
   if (host_memory_bytes < kMinimumHostMemoryBytes) {
     return 0;
   }
-  return std::clamp(host_memory_bytes / 8U, kMinimumBudgetBytes,
+  return std::clamp(host_memory_bytes / 16U, kMinimumBudgetBytes,
                     kMaximumBudgetBytes);
 }
 
@@ -71,7 +75,6 @@ bool MergeTextureMemoryClientSettingsOverrides(std::uint64_t budget_bytes,
   }
   const std::string key(kVideoMemoryOverride);
   if (budget_bytes != 0 && !overrides.contains(key)) {
-    // The override is a Roblox FInt, so it cannot carry more than INT32_MAX.
     const std::uint64_t clamped = std::min<std::uint64_t>(
         budget_bytes,
         static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));

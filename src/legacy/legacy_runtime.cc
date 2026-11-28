@@ -639,6 +639,19 @@ void* OpenRealGlesLibrary() {
 }
 
 void ApplyRuntimeDefaults() {
+  {
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page_sz = sysconf(_SC_PAGESIZE);
+  const bool low_mem =
+      pages > 0 && page_sz > 0 &&
+      static_cast<unsigned long long>(pages) * page_sz < 8ULL * 1024 * 1024 * 1024;
+  if (low_mem) {
+    SetEnvDefault("MOCKTAIL_ETC2_DECODE_THREADS", "1");
+    SetEnvDefault("MOCKTAIL_SMALL_TEXTURE_UPSCALE", "1");  // hindari GPU bloat
+    SetEnvDefault("MOCKTAIL_ENGINE_STACK_MB", "512");       // 1 GiB → 512 MiB
+    SetEnvDefault("MOCKTAIL_PRESENT_MODE", "fifo");
+  }
+}
   SetEnvDefault("MOCKTAIL_SOBER_MODE", "1");
   SetEnvDefault("MOCKTAIL_HEADLESS", "0");
   // Startup worker ownership is joined. Returning while it still references
@@ -910,7 +923,7 @@ void PumpRobloxMainThreadMessagesOnce() {
   static const bool force_early =
       IsEnabled("MOCKTAIL_FORCE_EARLY_MAIN_THREAD_MESSAGE_PUMP");
   static const bool pump_disabled =
-      !IsEnabled("MOCKTAIL_MAIN_THREAD_MESSAGE_PUMP");
+      IsDisabled("MOCKTAIL_MAIN_THREAD_MESSAGE_PUMP");
   static const bool trace_pump =
       IsEnabled("MOCKTAIL_TRACE_MAIN_THREAD_PUMP");
   static const int pump_limit =
@@ -4480,6 +4493,8 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       HasEnvValue("MOCKTAIL_CALL_REAL_APP_BRIDGE_START");
   const bool user_overrode_call_update_surface =
       HasEnvValue("MOCKTAIL_CALL_REAL_APP_BRIDGE_UPDATE_SURFACE");
+  const bool user_overrode_main_thread_message_pump =
+      HasEnvValue("MOCKTAIL_MAIN_THREAD_MESSAGE_PUMP");
 
   std::cout << "======================================================\n"
             << "  Mocktail Roblox Compatibility Layer\n"
@@ -4875,6 +4890,12 @@ int mocktail::legacy::Run(const runtime::CommandLineOptions& options,
       setenv("MOCKTAIL_APP_LIFECYCLE_ACTIVE", "1", 1);
       std::cout << "  [window] windowed startup: auto-enabled "
                 << "AppLifecycleNativeAdapter.setActive\n"
+                << std::flush;
+    }
+    if (!user_overrode_main_thread_message_pump) {
+      setenv("MOCKTAIL_MAIN_THREAD_MESSAGE_PUMP", "1", 1);
+      std::cout << "  [window] windowed startup: auto-enabled main-thread "
+                << "message pump\n"
                 << std::flush;
     }
     if (!user_overrode_call_update_surface) {

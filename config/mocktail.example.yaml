@@ -51,19 +51,17 @@ graphics:
   # frame_rate_limit: -1
   # Optional presentation synchronization override: auto, on, or off.
   # vsync: off
-  # Optional present mode: auto, fifo, mailbox, or immediate. With no other
-  # presentation override, native Wayland auto uses mailbox when supported.
-  # Roblox's Basic Settings continue to control the frame-rate cap.
-  # present_mode: auto
 
 performance:
   # Boolean (default: false): size Roblox scheduler/render queues from every
   # physical CPU core. A place's Lua/main thread can still remain serial.
   multithreaded_rendering: false
-  # String (default: throughput): `throughput` makes every physical core
-  # available to Roblox worker pools; `latency` preserves Roblox-managed pool
-  # sizes and coalesces midphase work. Supported: auto, latency, throughput.
-  physics_worker_mode: throughput
+  # String (default: auto): `auto` behaves like `latency` on 2-core/2-thread
+  # hosts and like `throughput` elsewhere. `throughput` makes every physical
+  # core available to Roblox worker pools; `latency` preserves Roblox-managed
+  # pool sizes and coalesces midphase work. Supported: auto, latency,
+  # throughput.
+  physics_worker_mode: auto
   # Integer MiB (default: 0): hard RAM cap for the Mocktail process tree.
   # 0 disables the cap. cgroup v2 also disables swap; other Linux systems use
   # an RSS+swap watchdog. 6144 is a conservative starting point for 32 GiB RAM.

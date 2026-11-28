@@ -85,8 +85,6 @@ bool ApplyInstalledResourceDefaults(std::string* error) {
        metadata_directory / "roblox_compatibility.json"},
       {"MOCKTAIL_UPDATE_SIGNING_TRUST_PATH",
        metadata_directory / "roblox_signing_certificates.json"},
-      {"MOCKTAIL_UPDATE_DOWNLOAD_SOURCES_PATH",
-       metadata_directory / "roblox_download_sources.json"},
       {"MOCKTAIL_BOOTSTRAP_SOURCES_PATH",
        metadata_directory / "roblox_bootstrap_sources.json"},
       {"MOCKTAIL_UPDATE_CANARY_BIN", executable},
@@ -149,6 +147,7 @@ bool ApplySupportedLaunchPolicy(bool interactive, std::string* error) {
       {"MOCKTAIL_RESUME_GAME_WITH_PLATFORM_PARAMS_AFTER_START_GAME", "0"},
       {"MOCKTAIL_SEND_APP_READY", "0"},
       {"MOCKTAIL_SEND_GAME_LOADED", "0"},
+      {"MOCKTAIL_MAIN_THREAD_MESSAGE_PUMP", "1"},
       {"MOCKTAIL_AUTO_EXIT_AFTER_PRESENT_MS", "0"},
   };
   for (const auto& [name, value] : defaults) {

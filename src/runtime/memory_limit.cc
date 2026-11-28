@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 
 namespace mocktail {
@@ -21,6 +22,30 @@ namespace {
 constexpr std::uint64_t kBytesPerKibibyte = 1024U;
 constexpr std::uint64_t kBytesPerMebibyte = 1024U * 1024U;
 constexpr int kWatchdogPollMilliseconds = 100;
+
+constexpr char kCgroupV2MemoryMax[] = "/sys/fs/cgroup/memory.max";
+constexpr char kCgroupV2MemoryCurrent[] = "/sys/fs/cgroup/memory.current";
+
+// Reads a cgroup v2 memory.max file. Returns true and sets *bytes when a
+// finite limit is configured; returns false when the file is absent, unreadable,
+// or set to "max" (no limit).
+bool ReadCgroupV2MemoryMax(std::uint64_t* bytes) {
+  std::ifstream input(kCgroupV2MemoryMax);
+  if (!input) {
+    return false;
+  }
+  std::string value;
+  if (!(input >> value)) {
+    return false;
+  }
+  if (value == "max") {
+    return false;
+  }
+  const char* begin = value.data();
+  const char* end = begin + value.size();
+  const std::from_chars_result parsed = std::from_chars(begin, end, *bytes);
+  return parsed.ec == std::errc() && parsed.ptr == end;
+}
 
 void WriteAllBestEffort(int descriptor, std::string_view bytes) {
   std::size_t offset = 0;
@@ -124,6 +149,16 @@ CgroupMemoryLimitResult MaybeReexecWithCgroupMemoryLimit(
   (void)reexec_arguments;
   if (limit_bytes == 0) {
     result.detail = "memory limit is disabled";
+    return result;
+  }
+  // When running inside a cgroup v2 hierarchy, prefer the delegated memory.max
+  // limit so the watchdog uses the same ceiling as the cgroup controller.
+  std::uint64_t cgroup_limit = 0;
+  if (ReadCgroupV2MemoryMax(&cgroup_limit) && cgroup_limit > 0 &&
+      cgroup_limit < limit_bytes) {
+    result.status = CgroupMemoryLimitStatus::kActive;
+    result.detail = "cgroup v2 memory.max=" +
+                    std::to_string(cgroup_limit) + " bytes";
     return result;
   }
   result.detail = "automatic cgroup scopes are disabled";

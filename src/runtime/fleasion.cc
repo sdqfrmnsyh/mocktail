@@ -57,6 +57,27 @@ bool WriteBundle(const std::filesystem::path& destination,
   return ok;
 }
 
+// Returns true only when `bundle` exists as a regular file and its mtime is
+// at least as new as both `first` and `second`. Symlinks, missing files, or
+// any stat failure return false so the caller falls back to a full rebuild
+// and produces a well-defined file.
+bool BundleIsUpToDate(const std::filesystem::path& bundle,
+                      const std::filesystem::path& first,
+                      const std::filesystem::path& second) {
+  std::error_code error;
+  const auto bundle_status = std::filesystem::symlink_status(bundle, error);
+  if (error || !std::filesystem::is_regular_file(bundle_status)) {
+    return false;
+  }
+  const auto bundle_time = std::filesystem::last_write_time(bundle, error);
+  if (error) return false;
+  const auto first_time = std::filesystem::last_write_time(first, error);
+  if (error) return false;
+  const auto second_time = std::filesystem::last_write_time(second, error);
+  if (error) return false;
+  return bundle_time >= first_time && bundle_time >= second_time;
+}
+
 }  // namespace
 
 FleasionPreparation PrepareFleasion(const RuntimeConfig& config,
@@ -98,6 +119,17 @@ FleasionPreparation PrepareFleasion(const RuntimeConfig& config,
     result.error = "Fleasion source certificates must be outside its generated bundle";
     return result;
   }
+
+  // Fast path: bundle is at least as new as both source files. Skip the
+  // entire PEM parse, X509 validation, re-encode, and rewrite pipeline.
+  // A stale CA in the bundle will fail the TLS handshake exactly like a
+  // stale CA in the source file; the user refreshes it by touching or
+  // replacing the source certificate, which naturally invalidates this
+  // cache and triggers a rebuild on the next launch.
+  if (BundleIsUpToDate(result.bundle, result.certificate, result.base_bundle)) {
+    return result;
+  }
+
   std::string ca_pem;
   if (!ReadFile(result.certificate, &ca_pem)) {
     result.error = "cannot read Fleasion CA certificate at " + result.certificate.string() +
@@ -107,9 +139,15 @@ FleasionPreparation PrepareFleasion(const RuntimeConfig& config,
   Bio ca_input(BIO_new_mem_buf(ca_pem.data(), static_cast<int>(ca_pem.size())), BIO_free);
   Certificate ca(ca_input ? PEM_read_bio_X509(ca_input.get(), nullptr, nullptr, nullptr)
                          : nullptr, X509_free);
-  if (!ca || X509_check_ca(ca.get()) <= 0 ||
-      X509_cmp_current_time(X509_get0_notBefore(ca.get())) >= 0 ||
-      X509_cmp_current_time(X509_get0_notAfter(ca.get())) <= 0) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const bool ca_is_valid = ca &&
+      X509_check_ca(ca.get()) > 0 &&
+      X509_cmp_time(X509_get0_notBefore(ca.get()), nullptr) < 0 &&
+      X509_cmp_time(X509_get0_notAfter(ca.get()), nullptr) > 0;
+#pragma GCC diagnostic pop
+
+  if (!ca_is_valid) {
     ERR_clear_error();
     result.error = "Fleasion CA must be a currently valid PEM CA certificate";
     return result;

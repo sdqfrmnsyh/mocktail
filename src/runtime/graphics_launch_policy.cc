@@ -101,12 +101,27 @@ bool ParsePciVendor(const std::string& raw, unsigned int* vendor) {
   return true;
 }
 
+// Enumerate /sys/class/drm once instead of probing card0..card15 by name.
+// On a typical host /sys/class/drm contains one or two `cardN` symlinks plus
+// `renderD*` and `cardN-*` connector nodes; a directory listing is therefore
+// one opendir instead of up to sixteen failing open() calls. Only `cardN`
+// entries (card followed by decimal digits) have a `device/vendor` file.
 HostGpus DetectHostGpus() {
   HostGpus gpus;
-  for (int index = 0; index < 16; ++index) {
-    const std::string path = "/sys/class/drm/card" + std::to_string(index) +
-                             "/device/vendor";
-    std::ifstream input(path);
+  std::error_code error;
+  const std::filesystem::path drm_root("/sys/class/drm");
+  for (std::filesystem::directory_iterator it(drm_root, error), end;
+       !error && it != end; it.increment(error)) {
+    const std::string name = it->path().filename().string();
+    if (name.size() < 5 || name.compare(0, 4, "card") != 0) {
+      continue;
+    }
+    const std::string_view suffix(name.data() + 4, name.size() - 4);
+    if (std::any_of(suffix.begin(), suffix.end(),
+                    [](char c) { return c < '0' || c > '9'; })) {
+      continue;
+    }
+    std::ifstream input(it->path() / "device" / "vendor");
     std::string raw;
     unsigned int vendor = 0;
     if (!(input >> raw) || !ParsePciVendor(raw, &vendor)) {
@@ -118,6 +133,9 @@ HostGpus DetectHostGpus() {
       gpus.nvidia = true;
     } else if (vendor == 0x1002) {
       gpus.amd = true;
+    }
+    if (gpus.intel && gpus.nvidia && gpus.amd) {
+      break;
     }
   }
   return gpus;
@@ -174,18 +192,23 @@ std::string SelectHardwareIcd(const HostGpus& gpus) {
 
 // Match Mesa ANV: 75% of RAM when the machine has more than 4GiB, else 50%.
 // Forcing 50 on an 8GiB UHD 620 iGPU advertises a smaller Vk heap than ANV
-// would, which increases BO eviction inside GEM_EXECBUFFER2.
+// would, which increases BO eviction inside GEM_EXECBUFFER2. MemTotal does
+// not change after boot, so the result is cached and the returned pointer
+// refers to a string literal with static storage duration.
 const char* AnvSysMemLimitPercent() {
-  std::ifstream input("/proc/meminfo");
-  std::string key;
-  unsigned long kb = 0;
-  std::string unit;
-  while (input >> key >> kb >> unit) {
-    if (key == "MemTotal:") {
-      return kb > 4UL * 1024UL * 1024UL ? "75" : "50";
+  static const char* const cached = []() -> const char* {
+    std::ifstream input("/proc/meminfo");
+    std::string key;
+    unsigned long kb = 0;
+    std::string unit;
+    while (input >> key >> kb >> unit) {
+      if (key == "MemTotal:") {
+        return kb > 4UL * 1024UL * 1024UL ? "75" : "50";
+      }
     }
-  }
-  return "50";
+    return "50";
+  }();
+  return cached;
 }
 
 bool ApplyVulkanIcdPolicy(const HostGpus& gpus, std::string* error) {
@@ -260,12 +283,19 @@ std::string SelectVulkanIcdManifest(
     std::vector<std::string> names;
     for (std::filesystem::directory_iterator iterator(directory, error), end;
          !error && iterator != end; iterator.increment(error)) {
+      // Cheap extension check first: vendor ICD directories routinely
+      // contain non-JSON files (README, .so, .conf), so skipping them before
+      // is_regular_file() avoids an unnecessary stat per non-JSON entry.
+      const std::filesystem::path& path = iterator->path();
+      if (path.extension() != ".json") {
+        continue;
+      }
       if (!iterator->is_regular_file(error)) {
         continue;
       }
-      const std::string name = iterator->path().filename().string();
-      if (name.find(".json") == std::string::npos ||
-          name.find(vendor) == std::string::npos || ForeignArchitecture(name)) {
+      const std::string name = path.filename().string();
+      if (name.find(vendor) == std::string::npos ||
+          ForeignArchitecture(name)) {
         continue;
       }
       names.push_back(name);
@@ -325,15 +355,50 @@ bool ApplyGraphicsLaunchPolicy(const RuntimeConfig& config,
     return false;
   }
 
+
+  if (config.graphics_backend() == GraphicsBackend::kSystem &&
+      config.present_mode() == "auto") {
+    if (!SetValue("MOCKTAIL_PRESENT_MODE", "fifo", error)) {
+      return false;
+    }
+  }
+
+  if (!SetValue("MOCKTAIL_DISABLE_MSAA", "1", error) ||
+      !SetValue("MOCKTAIL_TEXTURE_QUALITY", "low", error) ||
+      !SetValue("MOCKTAIL_RENDER_SCALE", "0.1", error)) {
+    return false;
+  }
+
+  if (!SetValue("DFIntDebugFRMQualityLevelOverride", "0", error) ||
+      !SetValue("DFFlagTextureQualityOverrideEnabled", "true", error) ||
+      !SetValue("DFIntTextureQualityOverride", "0", error) ||
+      !SetValue("FIntDebugForceMSAASamples", "0", error) ||
+      !SetValue("DFFlagDebugPauseVoxelizer", "false", error) ||
+      !SetValue("FFlagDebugSkyGray", "true", error) ||
+      !SetValue("FIntFRMMaxGrassDistance", "0", error) ||
+      !SetValue("FIntFRMMinGrassDistance", "0", error) ||
+      !SetValue("FFlagDisableAnimations", "True", error) ||
+      !SetValue("DFIntDebugDisablePostProcess", "1", error) ||
+      !SetValue("FIntMaxConcurrentParticles", "0", error) ||
+      !SetValue("FFlagDisableShadows", "True", error) ||
+      !SetValue("FIntDebugDisableBloom", "1", error)) {
+    return false;
+  }
+
   if (direct_vulkan) {
     const HostGpus gpus = DetectHostGpus();
     if (!SetDefault("MOCKTAIL_CLIENT_SETTINGS_OVERRIDES_JSON",
                     kVulkanClientSettingsOverrides, error) ||
-        !SetDefault("ANV_SYS_MEM_LIMIT", AnvSysMemLimitPercent(), error) ||
-        // Move GEM_EXECBUFFER2 off the application thread onto Mesa's submit
-        // worker so the render thread is not stuck in i915 ioctl.
-        !SetDefault("MESA_VK_ENABLE_SUBMIT_THREAD", "1", error) ||
         !ApplyVulkanIcdPolicy(gpus, error)) {
+      return false;
+    }
+
+    if (gpus.intel && !SetDefault("ANV_SYS_MEM_LIMIT", AnvSysMemLimitPercent(), error)) {
+      return false;
+    }
+
+    if (gpus.intel &&
+        !SetDefault("MESA_VK_ENABLE_SUBMIT_THREAD", "1", error)) {
       return false;
     }
     if (RadvIcdSelected() &&
@@ -341,10 +406,9 @@ bool ApplyGraphicsLaunchPolicy(const RuntimeConfig& config,
                     UsesCpuTextureOptions() ? "false" : "true", error)) {
       return false;
     }
-    // Low FRM only on Intel-only machines. Hybrid NVIDIA/AMD laptops should
-    // keep the desktop quality default on the discrete GPU.
+
     if (gpus.intel && !gpus.nvidia && !gpus.amd &&
-        !SetDefault("MOCKTAIL_GRAPHICS_QUALITY", "1", error)) {
+        !SetDefault("MOCKTAIL_GRAPHICS_QUALITY", "0", error)) {
       return false;
     }
   }

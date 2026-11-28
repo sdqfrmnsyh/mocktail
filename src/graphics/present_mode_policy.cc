@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <unistd.h>
 
 namespace mocktail {
 namespace graphics {
@@ -41,19 +42,22 @@ PresentModePolicy ResolvePresentModePolicy(std::string_view vsync_value,
 
 PresentModePolicy CachedPresentModePolicy() {
   static const PresentModePolicy policy = [] {
-    return ResolvePresentModePolicy(
+    const auto p = ResolvePresentModePolicy(
         EnvironmentOr("MOCKTAIL_VSYNC", "auto"),
         EnvironmentOr("MOCKTAIL_FRAME_RATE_LIMIT", "-1"),
         EnvironmentOr("MOCKTAIL_PRESENT_MODE", "auto"));
+    // Deteksi low-memory Linux (< 8 GB) → default ke Vsync (FIFO)
+    if (p == PresentModePolicy::kHostDefault) {
+      const long pages = sysconf(_SC_PHYS_PAGES);
+      const long page_sz = sysconf(_SC_PAGESIZE);
+      if (pages > 0 && page_sz > 0 &&
+          static_cast<unsigned long long>(pages) * page_sz < 8ULL * 1024 * 1024 * 1024) {
+        return PresentModePolicy::kVsync;
+      }
+    }
+    return p;
   }();
   return policy;
-}
-
-PresentModePolicy ResolveVulkanSurfacePolicy(PresentModePolicy configured,
-                                             bool wayland_surface) {
-  return wayland_surface && configured == PresentModePolicy::kHostDefault
-             ? PresentModePolicy::kMailbox
-             : configured;
 }
 
 std::vector<VkPresentModeKHR>
@@ -154,24 +158,19 @@ std::uint32_t PreferSwapchainMinImageCount(PresentModePolicy policy,
                                            std::uint32_t max_images) {
   std::uint32_t count = std::max(requested, min_images);
   if (policy == PresentModePolicy::kUnthrottled) {
-    constexpr std::uint32_t kUnthrottledImages = 5;
+    constexpr std::uint32_t kUnthrottledImages = 4;
     count = std::max(count, kUnthrottledImages);
     if (min_images != 0) {
-      count = std::max(count, min_images + 2);
+      count = std::max(count, min_images + 1);
     }
   } else if (policy == PresentModePolicy::kVsync) {
-    constexpr std::uint32_t kVsyncImages = 4;
+    constexpr std::uint32_t kVsyncImages = 3;
     count = std::max(count, kVsyncImages);
     if (min_images != 0) {
-      count = std::max(count, min_images + 2);
+      count = std::max(count, min_images + 1);
     }
   } else if (policy == PresentModePolicy::kMailbox) {
     count = std::max(count, 3U);
-    // The presentation engine can retain more than two images. Mailbox
-    // needs the surface minimum plus one to leave an image for acquisition.
-    if (min_images < UINT32_MAX) {
-      count = std::max(count, min_images + 1);
-    }
   }
   if (max_images != 0) {
     count = std::min(count, max_images);

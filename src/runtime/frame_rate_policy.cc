@@ -5,16 +5,18 @@
 
 #include <charconv>
 #include <string>
+#include <string_view>
 
 namespace mocktail {
 namespace runtime {
 namespace {
 
 bool SetCompatibleValue(nlohmann::json *object, const char *key,
-                        const std::string &value, std::string *error) {
+                        std::string_view value, std::string *error) {
   const auto existing = object->find(key);
   if (existing != object->end()) {
-    if (!existing->is_string() || existing->get<std::string>() != value) {
+    if (!existing->is_string() ||
+        existing->get_ref<const std::string &>() != value) {
       if (error != nullptr) {
         *error = std::string("frame-rate policy conflicts with ") + key;
       }
@@ -22,7 +24,7 @@ bool SetCompatibleValue(nlohmann::json *object, const char *key,
     }
     return true;
   }
-  (*object)[key] = value;
+  (*object)[key] = std::string(value);
   return true;
 }
 

@@ -4,31 +4,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
-#include <optional>
 
 namespace mocktail {
 namespace window {
 
 using MouseLockQueryCallback = bool (*)(void* context, bool* locked_center);
 
-struct PointerPosition {
-  float x = 0.0f;
-  float y = 0.0f;
-};
-
-enum class PointerReleasePosition { kDragStart, kWindowCenter, kUnchanged };
-
-struct PointerCaptureRequest {
-  bool relative_mode = false;
-  bool cursor_visible = true;
-  std::optional<PointerPosition> anchor;
-  PointerReleasePosition release_position = PointerReleasePosition::kUnchanged;
-};
-
 class PointerCaptureBackend {
  public:
   virtual ~PointerCaptureBackend() = default;
-  virtual bool Apply(const PointerCaptureRequest& request) = 0;
+  virtual bool Apply(bool relative_mode, bool cursor_visible) = 0;
 };
 
 class WindowPointerCaptureOwner final {
@@ -45,8 +30,7 @@ class WindowPointerCaptureOwner final {
   bool Pump(bool text_input_active);
   // Android's lock-center query does not represent desktop RMB camera drag,
   // so the SDL owner tracks that transient capture source independently.
-  bool OnRightButton(bool pressed, bool text_input_active,
-                     std::optional<PointerPosition> position = std::nullopt);
+  bool OnRightButton(bool pressed, bool text_input_active);
   // Shift can enable Roblox's persistent mouse lock while a transient RMB
   // camera drag is active. Refresh the native state after dispatching that
   // key so the subsequent RMB release preserves the intentional lock.
@@ -67,8 +51,7 @@ class WindowPointerCaptureOwner final {
   bool cursor_visible() const { return cursor_visible_; }
 
  private:
-  bool Apply(bool capture, bool cursor_visible,
-             PointerReleasePosition release_position);
+  bool Apply(bool capture, bool cursor_visible);
 
   PointerCaptureBackend* backend_ = nullptr;
   std::mutex mutex_;
@@ -79,24 +62,27 @@ class WindowPointerCaptureOwner final {
   bool clearing_ = false;
   bool focused_ = true;
   bool right_button_held_ = false;
-  std::optional<PointerPosition> right_drag_anchor_;
-  PointerReleasePosition release_position_ = PointerReleasePosition::kUnchanged;
+  bool native_lock_observed_ = false;
+  bool native_lock_was_active_before_right_drag_ = false;
   bool shift_key_pressed_during_right_drag_ = false;
+  bool wait_for_native_unlock_after_right_drag_ = false;
+  bool discard_next_motion_after_right_drag_ = false;
   bool captured_ = false;
   bool cursor_visible_ = true;
-  bool state_valid_ = true;
 };
 
 class SdlPointerCaptureBackend final : public PointerCaptureBackend {
  public:
   explicit SdlPointerCaptureBackend(void* window) : window_(window) {}
 
-  bool Apply(const PointerCaptureRequest& request) override;
+  bool Apply(bool relative_mode, bool cursor_visible) override;
 
  private:
   void* window_ = nullptr;
-  std::optional<PointerPosition> drag_start_;
+  float capture_anchor_x_ = 0.0f;
+  float capture_anchor_y_ = 0.0f;
   bool relative_mode_ = false;
+  bool capture_anchor_valid_ = false;
 };
 
 }  // namespace window

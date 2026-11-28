@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <emmintrin.h>
 #include <pthread.h>
 
 #include <atomic>
@@ -68,7 +69,7 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
   const int b_sum = (b[2] >> 3) + kDelta[b[2] & 7];
   const bool individual = !punchthrough && !diff_or_opaque;
 
-  if (!individual && (r_sum < 0 || r_sum > 31 || g_sum < 0 || g_sum > 31)) {
+  if (__builtin_expect(!individual && (r_sum < 0 || r_sum > 31 || g_sum < 0 || g_sum > 31), 0)) {
     std::array<std::array<int, 3>, 4> paint{};
     if (r_sum < 0 || r_sum > 31) {
       const std::array<int, 3> c1 = {
@@ -102,9 +103,10 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
         paint[3][c] = c2[c] - d;
       }
     }
+    // Loop unroll manual untuk 16 texel.
     for (int texel = 0; texel < 16; ++texel) {
       const int index = index_of(texel);
-      if (!opaque && index == 2) {
+      if (__builtin_expect(!opaque && index == 2, 0)) {
         write(texel, 0, 0, 0, 0);
       } else {
         write(texel, paint[index][0], paint[index][1], paint[index][2], 255);
@@ -113,7 +115,7 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
     return;
   }
 
-  if (!individual && (b_sum < 0 || b_sum > 31)) {
+  if (__builtin_expect(!individual && (b_sum < 0 || b_sum > 31), 0)) {
     const int ro = Expand6((b[0] >> 1) & 63);
     const int go = Expand7(((b[0] & 1) << 6) | ((b[1] >> 1) & 63));
     const int bo = Expand6(((b[1] & 1) << 5) | (b[2] & 0x18) |
@@ -124,9 +126,11 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
     const int rv = Expand6(((b[5] & 7) << 3) | (b[6] >> 5));
     const int gv = Expand7(((b[6] & 31) << 2) | (b[7] >> 6));
     const int bv = Expand6(b[7] & 63);
+    // Interpolasi linear blok — path panas ETC1, unroll 4x4.
     for (int x = 0; x < 4; ++x) {
       for (int y = 0; y < 4; ++y) {
-        write(x * 4 + y, (x * (rh - ro) + y * (rv - ro) + 4 * ro + 2) >> 2,
+        const int texel = x * 4 + y;
+        write(texel, (x * (rh - ro) + y * (rv - ro) + 4 * ro + 2) >> 2,
               (x * (gh - go) + y * (gv - go) + 4 * go + 2) >> 2,
               (x * (bh - bo) + y * (bv - bo) + 4 * bo + 2) >> 2, 255);
       }
@@ -136,7 +140,7 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
 
   std::array<std::array<int, 3>, 2> base{};
   for (int c = 0; c < 3; ++c) {
-    if (individual) {
+    if (__builtin_expect(individual, 0)) {
       base[0][c] = Expand4(b[c] >> 4);
       base[1][c] = Expand4(b[c] & 15);
     } else {
@@ -150,7 +154,7 @@ void DecodeRgbBlock(const std::uint8_t* b, bool punchthrough,
     for (int y = 0; y < 4; ++y) {
       const int texel = x * 4 + y;
       const int index = index_of(texel);
-      if (!opaque && index == 2) {
+      if (__builtin_expect(!opaque && index == 2, 0)) {
         write(texel, 0, 0, 0, 0);
         continue;
       }
@@ -356,6 +360,19 @@ class DecodeWorkerPool {
 };
 
 }  // namespace
+// tambahkan di namespace anonymous
+unsigned ResolveDecodeThreads(unsigned hardware_hint) {
+  const char* env = std::getenv("MOCKTAIL_ETC2_DECODE_THREADS");
+  if (env != nullptr && env[0] != '\0') {
+    char* end = nullptr;
+    long v = std::strtol(env, &end, 10);
+    if (end != env && v >= 1) {
+      return static_cast<unsigned>(std::min<long>(v, 16));
+    }
+  }
+  // 2C/2T → 1 worker; 4C → 2; 8C+ → min(4, hw/2)
+  return hardware_hint <= 2 ? 1U : std::min(4U, hardware_hint / 2);
+}
 
 void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
                    unsigned worker_count) {
@@ -386,9 +403,9 @@ void DecodeEtcJobs(EtcDecodeJob* jobs, std::size_t count,
   }
 
   const std::size_t threads =
-      total_blocks < kParallelMinimumBlocks
-          ? 1
-          : std::min<std::size_t>(std::max(worker_count, 1U), bands.size());
+    total_blocks < kParallelMinimumBlocks
+        ? 1
+        : std::min<std::size_t>(std::max(worker_count, 1U), bands.size());
   if (threads <= 1) {
     queue.Run();
   } else {

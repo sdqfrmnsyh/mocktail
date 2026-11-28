@@ -60,10 +60,6 @@ set(MOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST
   CACHE FILEPATH
   "Fallback signing trust manifest used outside an installed runtime"
 )
-set(MOCKTAIL_DEFAULT_DOWNLOAD_SOURCES_MANIFEST
-  "${CMAKE_SOURCE_DIR}/config/roblox_download_sources.json"
-  CACHE FILEPATH "Pinned Roblox APK download sources"
-)
 set(MOCKTAIL_DISCORD_APPLICATION_ID "1537088975720812655" CACHE STRING
   "Discord application ID baked into Mocktail Rich Presence releases"
 )
@@ -84,12 +80,102 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # libjnivm uses C++ exceptions, so these cannot be directory-wide.
 add_library(mocktail_compile_options INTERFACE)
 target_compile_options(mocktail_compile_options INTERFACE
-  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Wno-unused-parameter;-fno-exceptions;-g>"
-)
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Wno-unused-parameter;-fno-exceptions>"
+  # Release builds do not ship DWARF data. Unconditional -g inflated the
+  # runtime to tens of megabytes, which costs page-in time and disk on
+  # low-end hosts without helping a stripped deployment.
+  "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>>:-g>"
+  # Omit frame pointer on Release: x86-64 does not need it, frees a register,
+  # and shrinks the prologue/epilogue of every function.
+  "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-fomit-frame-pointer>"
+  # -ffunction-sections / -fdata-sections + --gc-sections di linker membuang
+  # kode yang tidak digunakan, memperkecil binary dan mempercepat page-in.
+  "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-ffunction-sections;-fdata-sections>"
+  # -O2 pada Release untuk stabilitas pada CPU 2-core (Excavator).
+  "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-O2>"
+  )
+
+# Host-tuned code generation. On by default for single-host deployments on
+# low-end hardware (e.g. AMD A4-9125 Excavator) where per-instruction gains
+# matter more than cross-CPU portability.
+option(MOCKTAIL_NATIVE_OPTIMIZATION
+  "Tune code generation for the build host CPU (not portable)" ON)
+# Link-time optimization generally buys a smaller and slightly faster binary
+# at the cost of build time and link memory. Builds are opt-in so release
+# packaging stays reproducible with the stock flags.
+option(MOCKTAIL_ENABLE_LTO
+  "Enable link-time optimization for the runtime and helper binaries" OFF)
+# -ffast-math pada Release mempercepat floating-point (ETC1 transcoder, grafis)
+# dengan dikorbankannya presisi IEEE ketat. Aman untuk iGPU Radeon R3.
+option(MOCKTAIL_FAST_MATH
+  "Enable -ffast-math on Release builds" OFF)
+# Profile-Guided Optimization: dua opsi untuk dua fase build (instrument / use).
+option(MOCKTAIL_PGO_GENERATE
+  "Generate PGO profiling instrumentation" OFF)
+option(MOCKTAIL_PGO_USE
+  "Use PGO profiling data for final optimization" OFF)
+
+if(MOCKTAIL_NATIVE_OPTIMIZATION)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR
+      "MOCKTAIL_NATIVE_OPTIMIZATION requires GCC or Clang")
+  endif()
+  target_compile_options(mocktail_compile_options INTERFACE
+    -march=native
+    -mtune=native
+    # PIE runtime: skip the extra PLT hop for host C library shims that are
+    # resolved at load time anyway.
+    -fno-plt
+  )
+endif()
+
+if(MOCKTAIL_FAST_MATH AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(mocktail_compile_options INTERFACE -ffast-math)
+endif()
+
+if(MOCKTAIL_PGO_GENERATE)
+  target_compile_options(mocktail_compile_options INTERFACE -fprofile-generate)
+  add_link_options(-fprofile-generate)
+endif()
+if(MOCKTAIL_PGO_USE)
+  target_compile_options(mocktail_compile_options INTERFACE -fprofile-use)
+  add_link_options(-fprofile-use)
+endif()
+
+if(MOCKTAIL_ENABLE_LTO)
+  if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(FATAL_ERROR "MOCKTAIL_ENABLE_LTO requires GCC or Clang")
+  endif()
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT MOCKTAIL_IPO_SUPPORTED
+    OUTPUT MOCKTAIL_IPO_ERROR LANGUAGES CXX)
+  if(NOT MOCKTAIL_IPO_SUPPORTED)
+    message(FATAL_ERROR
+      "MOCKTAIL_ENABLE_LTO requested but IPO is unavailable: "
+      "${MOCKTAIL_IPO_ERROR}")
+  endif()
+  target_compile_options(mocktail_compile_options INTERFACE -flto=auto)
+  add_link_options(-flto=auto)
+endif()
 
 function(mocktail_apply_compile_options target_name)
   target_link_libraries(${target_name} PRIVATE mocktail_compile_options)
 endfunction()
+
+# Opsi build untuk mengurangi ukuran binary dan waktu kompilasi pada host
+# rendah sumber daya (2-core, 7GiB RAM). Fitur yang tidak digunakan dapat
+# dimatikan untuk menghindari kompilasi dan linking kode yang tidak perlu.
+option(MOCKTAIL_ENABLE_AUDIO "Build audio subsystem (OpenSL/SDL/FMOD)" ON)
+option(MOCKTAIL_ENABLE_WEBVIEW "Build WebView helper and browser service bridge" ON)
+option(MOCKTAIL_ENABLE_UPDATE "Build update/payload download subsystem" ON)
+option(MOCKTAIL_ENABLE_DISCORD_RPC "Build Discord rich presence integration" ON)
+
+# Strip lebih agresif pada Release: hapus semua simbol debug dan unused.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(mocktail_compile_options INTERFACE
+    -DNDEBUG
+  )
+endif()
 
 option(MOCKTAIL_ENABLE_UPSTREAM_JNIVM
   "Build upstream libjnivm for the incremental JNI runtime migration" ON)
@@ -159,34 +245,36 @@ foreach(graphics_test_target IN ITEMS
   endif()
 endforeach()
 
-include(${CMAKE_SOURCE_DIR}/cmake/MocktailAudio.cmake)
-foreach(audio_target IN ITEMS
-    mocktail_audio_core
-    mocktail_audio_sdl
-    mocktail_audio_fmod_java_runtime
-    mocktail_fmod_jni_audio_bridge
-    mocktail_audio_opensl_adapter
-    mocktail_opensles)
-  mocktail_apply_compile_options(${audio_target})
-endforeach()
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
-   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
-  # GCC 16 reports a false array-bounds warning in this translation unit.
-  target_compile_options(mocktail_audio_opensl_adapter PRIVATE
-    -Wno-array-bounds
-  )
-endif()
-if(TARGET audio_foundation_test)
-  mocktail_apply_compile_options(audio_foundation_test)
-endif()
-if(TARGET opensl_playback_runtime_test)
-  mocktail_apply_compile_options(opensl_playback_runtime_test)
-endif()
-if(TARGET fmod_java_audio_runtime_test)
-  mocktail_apply_compile_options(fmod_java_audio_runtime_test)
-endif()
-if(TARGET fmod_jni_audio_bridge_test)
-  mocktail_apply_compile_options(fmod_jni_audio_bridge_test)
+if(MOCKTAIL_ENABLE_AUDIO)
+  include(${CMAKE_SOURCE_DIR}/cmake/MocktailAudio.cmake)
+  foreach(audio_target IN ITEMS
+      mocktail_audio_core
+      mocktail_audio_sdl
+      mocktail_audio_fmod_java_runtime
+      mocktail_fmod_jni_audio_bridge
+      mocktail_audio_opensl_adapter
+      mocktail_opensles)
+    mocktail_apply_compile_options(${audio_target})
+  endforeach()
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+     CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    # GCC 16 reports a false array-bounds warning in this translation unit.
+    target_compile_options(mocktail_audio_opensl_adapter PRIVATE
+      -Wno-array-bounds
+    )
+  endif()
+  if(TARGET audio_foundation_test)
+    mocktail_apply_compile_options(audio_foundation_test)
+  endif()
+  if(TARGET opensl_playback_runtime_test)
+    mocktail_apply_compile_options(opensl_playback_runtime_test)
+  endif()
+  if(TARGET fmod_java_audio_runtime_test)
+    mocktail_apply_compile_options(fmod_java_audio_runtime_test)
+  endif()
+  if(TARGET fmod_jni_audio_bridge_test)
+    mocktail_apply_compile_options(fmod_jni_audio_bridge_test)
+  endif()
 endif()
 
 include(${CMAKE_SOURCE_DIR}/cmake/MocktailElfCompatibility.cmake)
@@ -211,48 +299,48 @@ pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(LIBADWAITA REQUIRED IMPORTED_TARGET "libadwaita-1>=1.6")
 pkg_check_modules(WEBKITGTK6 REQUIRED IMPORTED_TARGET webkitgtk-6.0)
 
-add_library(mocktail_update STATIC
-  src/update/android_manifest.cc
-  src/update/apk_bundle.cc
-  src/update/apk_provider.cc
-  src/update/apk_signature.cc
-  src/update/apkpure_provider.cc
-  src/update/candidate_approval.cc
-  src/update/compatibility_catalog.cc
-  src/update/http_download.cc
-  src/update/host_abi_deriver.cc
-  src/update/payload_integrity.cc
-  src/update/payload_store.cc
-  src/update/pinned_apk_provider.cc
-  src/update/readiness_canary.cc
-  src/update/state_file.cc
-  src/update/unsafe_latest_runner.cc
-  src/update/update_config.cc
-  src/update/update_coordinator.cc
-  src/update/zip_archive.cc
-)
-add_library(Mocktail::Update ALIAS mocktail_update)
-target_include_directories(mocktail_update PUBLIC include)
-target_link_libraries(mocktail_update PUBLIC
-  Mocktail::Compat
-  CURL::libcurl
-  OpenSSL::Crypto
-  PkgConfig::LIBYAML
-  PkgConfig::MINIZIP
-  PkgConfig::CAPSTONE
-  nlohmann_json::nlohmann_json
-  Threads::Threads
-)
-mocktail_apply_compile_options(mocktail_update)
+if(MOCKTAIL_ENABLE_UPDATE)
+  add_library(mocktail_update STATIC
+    src/update/android_manifest.cc
+    src/update/apk_bundle.cc
+    src/update/apk_provider.cc
+    src/update/apk_signature.cc
+    src/update/apkpure_provider.cc
+    src/update/candidate_approval.cc
+    src/update/compatibility_catalog.cc
+    src/update/http_download.cc
+    src/update/host_abi_deriver.cc
+    src/update/payload_integrity.cc
+    src/update/payload_store.cc
+    src/update/readiness_canary.cc
+    src/update/state_file.cc
+    src/update/unsafe_latest_runner.cc
+    src/update/update_config.cc
+    src/update/update_coordinator.cc
+    src/update/zip_archive.cc
+  )
+  add_library(Mocktail::Update ALIAS mocktail_update)
+  target_include_directories(mocktail_update PUBLIC include)
+  target_link_libraries(mocktail_update PUBLIC
+    Mocktail::Compat
+    CURL::libcurl
+    OpenSSL::Crypto
+    PkgConfig::LIBYAML
+    PkgConfig::MINIZIP
+    PkgConfig::CAPSTONE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  )
+  mocktail_apply_compile_options(mocktail_update)
 
-add_executable(mocktail_updater src/update/main.cc)
-target_link_libraries(mocktail_updater PRIVATE Mocktail::Update)
-target_compile_definitions(mocktail_updater PRIVATE
-  "MOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST=\"${MOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST}\""
-  "MOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST=\"${MOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST}\""
-  "MOCKTAIL_DEFAULT_DOWNLOAD_SOURCES_MANIFEST=\"${MOCKTAIL_DEFAULT_DOWNLOAD_SOURCES_MANIFEST}\""
-)
-mocktail_apply_compile_options(mocktail_updater)
+  add_executable(mocktail_updater src/update/main.cc)
+  target_link_libraries(mocktail_updater PRIVATE Mocktail::Update)
+  target_compile_definitions(mocktail_updater PRIVATE
+    "MOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST=\"${MOCKTAIL_DEFAULT_COMPATIBILITY_MANIFEST}\""
+    "MOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST=\"${MOCKTAIL_DEFAULT_SIGNING_TRUST_MANIFEST}\""
+  )
+  mocktail_apply_compile_options(mocktail_updater)
+endif()
 
 add_library(mocktail_legacy_jnivm STATIC
   src/jnivm/jnivm.cc
@@ -274,7 +362,6 @@ target_include_directories(mocktail_legacy_jnivm PUBLIC
 add_library(mocktail_runtime STATIC
   src/runtime/command_line.cc
   src/runtime/crash_report_policy.cc
-  src/runtime/discord_rpc.cc
   src/runtime/device_memory_profile.cc
   src/runtime/device_profile.cc
   src/runtime/environment.cc
@@ -317,6 +404,9 @@ add_library(mocktail_runtime STATIC
   src/runtime/system_proxy.cc
   src/runtime/texture_memory_policy.cc
 )
+if(MOCKTAIL_ENABLE_DISCORD_RPC)
+  target_sources(mocktail_runtime PRIVATE src/runtime/discord_rpc.cc)
+endif()
 add_library(Mocktail::Runtime ALIAS mocktail_runtime)
 target_include_directories(mocktail_runtime PUBLIC include)
 target_include_directories(mocktail_runtime PUBLIC
@@ -396,36 +486,38 @@ target_link_libraries(mocktail_services PUBLIC
 )
 mocktail_apply_compile_options(mocktail_services)
 
-add_library(mocktail_webview_launcher STATIC
-  src/runtime/webview_helper_launcher.cc
-)
-add_library(Mocktail::WebViewLauncher ALIAS mocktail_webview_launcher)
-target_include_directories(mocktail_webview_launcher PUBLIC include)
-target_link_libraries(mocktail_webview_launcher PUBLIC CURL::libcurl)
-mocktail_apply_compile_options(mocktail_webview_launcher)
+if(MOCKTAIL_ENABLE_WEBVIEW)
+  add_library(mocktail_webview_launcher STATIC
+    src/runtime/webview_helper_launcher.cc
+  )
+  add_library(Mocktail::WebViewLauncher ALIAS mocktail_webview_launcher)
+  target_include_directories(mocktail_webview_launcher PUBLIC include)
+  target_link_libraries(mocktail_webview_launcher PUBLIC CURL::libcurl)
+  mocktail_apply_compile_options(mocktail_webview_launcher)
 
-add_library(mocktail_webview_helper_policy STATIC
-  src/webview/webview_helper_policy.cc
-)
-add_library(Mocktail::WebViewHelperPolicy ALIAS mocktail_webview_helper_policy)
-target_include_directories(mocktail_webview_helper_policy PUBLIC src)
-target_link_libraries(mocktail_webview_helper_policy PUBLIC
-  PkgConfig::WEBKITGTK6
-  nlohmann_json::nlohmann_json
-)
-mocktail_apply_compile_options(mocktail_webview_helper_policy)
+  add_library(mocktail_webview_helper_policy STATIC
+    src/webview/webview_helper_policy.cc
+  )
+  add_library(Mocktail::WebViewHelperPolicy ALIAS mocktail_webview_helper_policy)
+  target_include_directories(mocktail_webview_helper_policy PUBLIC src)
+  target_link_libraries(mocktail_webview_helper_policy PUBLIC
+    PkgConfig::WEBKITGTK6
+    nlohmann_json::nlohmann_json
+  )
+  mocktail_apply_compile_options(mocktail_webview_helper_policy)
 
-add_executable(mocktail_webview_helper
-  src/webview/mocktail_webview_helper.cc
-)
-target_link_libraries(mocktail_webview_helper PRIVATE
-  Mocktail::WebViewLauncher
-  Mocktail::WebViewHelperPolicy
-  Mocktail::Runtime
-  PkgConfig::GTK4
-  PkgConfig::WEBKITGTK6
-)
-mocktail_apply_compile_options(mocktail_webview_helper)
+  add_executable(mocktail_webview_helper
+    src/webview/mocktail_webview_helper.cc
+  )
+  target_link_libraries(mocktail_webview_helper PRIVATE
+    Mocktail::WebViewLauncher
+    Mocktail::WebViewHelperPolicy
+    Mocktail::Runtime
+    PkgConfig::GTK4
+    PkgConfig::WEBKITGTK6
+  )
+  mocktail_apply_compile_options(mocktail_webview_helper)
+endif()
 
 add_library(mocktail_auth_runtime_composition STATIC
   src/runtime/auth_runtime_composition.cc
@@ -671,31 +763,43 @@ set_target_properties(mocktail PROPERTIES
   INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/mocktail"
 )
 
+# --gc-sections membuang fungsi dan data yang tidak direferensikan, memperkecil
+# binary dan mempercepat startup pada disk lambat.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_link_options(mocktail PRIVATE -Wl,--gc-sections)
+endif()
+
 set(MOCKTAIL_INSTALL_RUNTIME_DIR "${CMAKE_INSTALL_LIBDIR}/mocktail")
 set(MOCKTAIL_INSTALL_DATA_DIR "${CMAKE_INSTALL_DATADIR}/mocktail")
 
 install(TARGETS mocktail
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
-install(TARGETS
-    mocktail
-    mocktail_updater
-    mocktail_failure_dialog
-    mocktail_webview_helper
-    mocktail_cookie_helper
-    mocktail_audio_sdl
-    mocktail_opensles
-    stub_sys_m
-    stub_sys_z
-    stub_sys_dl
-    stub_sys_c
-    stub_android
-    stub_log
-    stub_mediandk
-    stub_openmax
-    stub_egl
-    stub_glesv2
-    stub_vulkan
+set(mocktail_install_runtime_libs
+  mocktail_failure_dialog
+  mocktail_cookie_helper
+  stub_sys_m
+  stub_sys_z
+  stub_sys_dl
+  stub_sys_c
+  stub_android
+  stub_log
+  stub_mediandk
+  stub_openmax
+  stub_egl
+  stub_glesv2
+  stub_vulkan
+)
+if(MOCKTAIL_ENABLE_UPDATE)
+  list(APPEND mocktail_install_runtime_libs mocktail_updater)
+endif()
+if(MOCKTAIL_ENABLE_WEBVIEW)
+  list(APPEND mocktail_install_runtime_libs mocktail_webview_helper)
+endif()
+if(MOCKTAIL_ENABLE_AUDIO)
+  list(APPEND mocktail_install_runtime_libs mocktail_audio_sdl mocktail_opensles)
+endif()
+install(TARGETS ${mocktail_install_runtime_libs}
   RUNTIME DESTINATION "${MOCKTAIL_INSTALL_RUNTIME_DIR}"
   LIBRARY DESTINATION "${MOCKTAIL_INSTALL_RUNTIME_DIR}"
 )
@@ -707,7 +811,6 @@ endif()
 install(FILES
     config/roblox_compatibility.json
     config/roblox_bootstrap_sources.json
-    config/roblox_download_sources.json
     config/roblox_host_abi_reference.json
     config/roblox_signing_certificates.json
   DESTINATION "${MOCKTAIL_INSTALL_DATA_DIR}/metadata"
@@ -809,7 +912,17 @@ include(CPack)
 
 add_dependencies(mocktail all_stubs)
 add_dependencies(mocktail mocktail_failure_dialog)
-add_dependencies(mocktail mocktail_webview_helper mocktail_cookie_helper)
+add_dependencies(mocktail mocktail_cookie_helper)
+if(MOCKTAIL_ENABLE_WEBVIEW)
+  add_dependencies(mocktail mocktail_webview_helper)
+endif()
+
+# Strip lebih agresif pada Release: hapus semua simbol debug dan unused.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  set_target_properties(mocktail PROPERTIES
+    LINK_FLAGS "-Wl,--gc-sections -Wl,--strip-all"
+  )
+endif()
 
 if(BUILD_TESTING)
   add_subdirectory(tests)

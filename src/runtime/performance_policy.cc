@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -27,21 +28,32 @@ struct ClientSetting {
   std::string_view value;
 };
 
+// Returns true if `object` either does not contain `name`, or already maps it
+// to the same value as `setting.value`. In the not-present case the mapping
+// is inserted. In the conflict case an error message is written and false is
+// returned, so a caller-supplied override that conflicts with a
+// Roblox-enforced value fails loudly instead of being silently overwritten.
+//
+// `nlohmann::json::find` requires a `std::string` key on the default object
+// type (std::map), so `name` is materialized once. The comparison path uses
+// `get_ref<const std::string&>` to avoid a temporary copy of the existing
+// value, which matters because the merge helpers call this function roughly
+// seventy times per launch.
 bool SetCompatibleValue(nlohmann::json* object, const ClientSetting& setting,
                         std::string* error) {
   const std::string name(setting.name);
-  const std::string value(setting.value);
   const auto existing = object->find(name);
   if (existing != object->end()) {
-    if (!existing->is_string() || existing->get<std::string>() != value) {
+    if (!existing->is_string() ||
+        existing->get_ref<const std::string&>() != setting.value) {
       if (error != nullptr) {
-        *error = std::string("performance policy conflicts with ") + name;
+        *error = "performance policy conflicts with " + name;
       }
       return false;
     }
     return true;
   }
-  (*object)[name] = value;
+  (*object)[name] = std::string(setting.value);
   return true;
 }
 
@@ -65,10 +77,62 @@ int LogicalCpuFallback(const cpu_set_t* allowed) {
   if (count > 0) {
     return count;
   }
-  return static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
+  // std::thread::hardware_concurrency is a sysconf() call; cache it so
+  // repeated affinity probes do not re-query the kernel each time.
+  static const int fallback = [] {
+    const unsigned int concurrency = std::thread::hardware_concurrency();
+    return static_cast<int>(concurrency > 0 ? concurrency : 1);
+  }();
+  return fallback;
+}
+
+// The topology probe reads one sysfs file pair per allowed CPU. This routine
+// runs both during policy parsing and again during the first client-settings
+// merge, so the public DetectAvailablePhysicalCoreCount() memoizes the
+// result. Affinity is a per-process attribute that does not change after
+// startup, so caching is safe for the lifetime of the process.
+int DetectAvailablePhysicalCoreCountImpl() {
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+    return LogicalCpuFallback(nullptr);
+  }
+
+  std::set<std::pair<int, int>> physical_cores;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &allowed)) {
+      continue;
+    }
+    int package_id = 0;
+    int core_id = 0;
+    if (!ReadTopologyValue(cpu, "physical_package_id", &package_id) ||
+        !ReadTopologyValue(cpu, "core_id", &core_id)) {
+      return LogicalCpuFallback(&allowed);
+    }
+    physical_cores.emplace(package_id, core_id);
+  }
+  return physical_cores.empty() ? LogicalCpuFallback(&allowed)
+                                : static_cast<int>(physical_cores.size());
 }
 
 }  // namespace
+
+int DetectAvailablePhysicalCoreCount() {
+  // Magic-static initialization guarantees thread-safe one-shot evaluation
+  // without an explicit mutex.
+  static const int cached = DetectAvailablePhysicalCoreCountImpl();
+  return cached;
+}
+
+PhysicsWorkerMode ResolvePhysicsWorkerMode(const PerformancePolicy& policy) {
+  if (policy.physics_worker_mode != PhysicsWorkerMode::kAuto) {
+    return policy.physics_worker_mode;
+  }
+  const int cores = policy.physical_core_count > 0
+                        ? policy.physical_core_count
+                        : DetectAvailablePhysicalCoreCount();
+  return cores <= 2 ? PhysicsWorkerMode::kLatency : PhysicsWorkerMode::kAuto;
+}
 
 bool ParsePhysicsWorkerMode(std::string_view value, PhysicsWorkerMode* mode) {
   if (mode == nullptr) {
@@ -130,30 +194,6 @@ PerformancePolicy ParsePerformancePolicy(
   return policy;
 }
 
-int DetectAvailablePhysicalCoreCount() {
-  cpu_set_t allowed;
-  CPU_ZERO(&allowed);
-  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-    return LogicalCpuFallback(nullptr);
-  }
-
-  std::set<std::pair<int, int>> physical_cores;
-  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-    if (!CPU_ISSET(cpu, &allowed)) {
-      continue;
-    }
-    int package_id = 0;
-    int core_id = 0;
-    if (!ReadTopologyValue(cpu, "physical_package_id", &package_id) ||
-        !ReadTopologyValue(cpu, "core_id", &core_id)) {
-      return LogicalCpuFallback(&allowed);
-    }
-    physical_cores.emplace(package_id, core_id);
-  }
-  return physical_cores.empty() ? LogicalCpuFallback(&allowed)
-                                : static_cast<int>(physical_cores.size());
-}
-
 bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
                                              std::string_view base_json,
                                              std::string* merged_json,
@@ -178,9 +218,19 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
     }
     return false;
   }
+  // `auto` leaves Roblox-managed pool sizes alone on hosts with enough real
+  // cores. On a 2-core/2-thread CPU (common low-end laptop APUs) waking a
+  // worker per core for physics contact work costs more in scheduler
+  // contention than it buys in parallelism, so batch the midphase work
+  // instead. This keeps the policy deterministic: only the explicit
+  // `throughput` mode expands pools.
+  const PhysicsWorkerMode physics_mode = ResolvePhysicsWorkerMode(policy);
   if (!policy.multithreaded_rendering &&
-      policy.physics_worker_mode == PhysicsWorkerMode::kAuto) {
-    *merged_json = overrides.dump();
+      physics_mode == PhysicsWorkerMode::kAuto) {
+    // No overrides to add. `overrides` was already validated above, so the
+    // serialized form is semantically identical to the input. Passing the
+    // validated input through avoids the round-trip through the serializer.
+    *merged_json = base_json.empty() ? std::string("{}") : std::string(base_json);
     return true;
   }
   const auto apply_settings = [&overrides,
@@ -193,8 +243,8 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
     return true;
   };
   const bool throughput_mode =
-      policy.physics_worker_mode == PhysicsWorkerMode::kThroughput;
-  if (policy.physics_worker_mode == PhysicsWorkerMode::kLatency) {
+      physics_mode == PhysicsWorkerMode::kThroughput;
+  if (physics_mode == PhysicsWorkerMode::kLatency) {
     const std::array<ClientSetting, 1> physics_settings = {{
         {"DFIntSimMidPhaseContactPipelineBatchSize", "128"},
     }};
@@ -205,7 +255,7 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
   int render_worker_count = 0;
   if (throughput_mode ||
       (policy.multithreaded_rendering &&
-       policy.physics_worker_mode != PhysicsWorkerMode::kLatency)) {
+       physics_mode != PhysicsWorkerMode::kLatency)) {
     const int available_workers = policy.physical_core_count > 0
                                       ? policy.physical_core_count
                                       : DetectAvailablePhysicalCoreCount();
@@ -227,7 +277,7 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
       return false;
     }
   } else if (policy.multithreaded_rendering &&
-             policy.physics_worker_mode != PhysicsWorkerMode::kLatency) {
+             physics_mode != PhysicsWorkerMode::kLatency) {
     const std::string workers = std::to_string(render_worker_count);
     const std::array<ClientSetting, 2> scheduler_settings = {{
         {"FIntTaskSchedulerThreadMin", workers},
@@ -238,7 +288,7 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
     }
   }
   if ((policy.multithreaded_rendering || throughput_mode) &&
-      policy.physics_worker_mode != PhysicsWorkerMode::kLatency) {
+      physics_mode != PhysicsWorkerMode::kLatency) {
     const std::string workers = std::to_string(render_worker_count);
     const std::string occlusion_workers =
         std::to_string(std::max(1, render_worker_count / 2));

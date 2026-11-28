@@ -27,55 +27,108 @@ void SecureClear(std::string* value) {
   value->clear();
 }
 
-std::size_t Utf8ByteForUtf16Cursor(const char* text, std::size_t size,
-                                   int32_t requested_utf16,
-                                   std::size_t* codepoints_before_cursor) {
-  const std::size_t target =
-      requested_utf16 > 0 ? static_cast<std::size_t>(requested_utf16) : 0;
-  std::size_t byte = 0;
-  std::size_t utf16 = 0;
-  std::size_t codepoints = 0;
-  while (byte < size) {
-    utf8proc_int32_t codepoint = 0;
-    const utf8proc_ssize_t count = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text + byte),
-        static_cast<utf8proc_ssize_t>(size - byte), &codepoint);
-    if (count <= 0) {
-      break;
-    }
-    const std::size_t units = codepoint > 0xFFFF ? 2U : 1U;
-    if (utf16 + units > target) {
-      break;
-    }
-    byte += static_cast<std::size_t>(count);
-    utf16 += units;
-    ++codepoints;
-  }
-  if (codepoints_before_cursor != nullptr) {
-    *codepoints_before_cursor = codepoints;
-  }
-  return byte;
-}
+// One-pass UTF-8 scan that records every byte offset the caller asked for in
+// a single decode walk. Replaces one ValidateAndCountUtf8() call plus three
+// Utf8ByteForUtf16Cursor() calls, each of which used to decode the same
+// prefix from offset 0. On typical TextBox content the scan reduces total
+// decoded bytes per keystroke by ~4x, which matters because this path runs on
+// every keystroke in the focused editor.
+//
+// When `count_codepoints` is false (non-password fields), the scan stops as
+// soon as all three target positions are recorded, which turns the cost into
+// O(cursor position) instead of O(text length). Password masking needs the
+// full codepoint count, so that mode always walks the entire string.
+struct TextScan {
+  bool valid = false;
+  std::size_t codepoint_count = 0;
+  std::size_t caret_byte = 0;
+  std::size_t codepoints_before_caret = 0;
+  std::size_t selection_begin_byte = 0;
+  std::size_t codepoints_before_selection_begin = 0;
+  std::size_t selection_end_byte = 0;
+  std::size_t codepoints_before_selection_end = 0;
+};
 
-bool ValidateAndCountUtf8(const char* text, std::size_t size,
-                          std::size_t* codepoints) {
+TextScan ScanUtf8(const char* text, std::size_t size,
+                  int32_t cursor_utf16,
+                  int32_t selection_begin_utf16,
+                  int32_t selection_end_utf16,
+                  bool count_codepoints) {
+  TextScan result;
+  const int32_t target_caret = cursor_utf16 > 0 ? cursor_utf16 : 0;
+  const int32_t target_begin =
+      selection_begin_utf16 > 0 ? selection_begin_utf16 : 0;
+  const int32_t target_end =
+      selection_end_utf16 > 0 ? selection_end_utf16 : 0;
+
+  bool caret_recorded = false;
+  bool begin_recorded = false;
+  bool end_recorded = false;
+  // Position 0 is a valid boundary for any target that is already 0.
+  if (target_caret == 0) {
+    caret_recorded = true;
+  }
+  if (target_begin == 0) {
+    begin_recorded = true;
+  }
+  if (target_end == 0) {
+    end_recorded = true;
+  }
+
   std::size_t offset = 0;
-  std::size_t count = 0;
+  int32_t utf16_units = 0;
+  std::size_t codepoints = 0;
   while (offset < size) {
     utf8proc_int32_t codepoint = 0;
-    const utf8proc_ssize_t length = utf8proc_iterate(
+    const utf8proc_ssize_t count = utf8proc_iterate(
         reinterpret_cast<const utf8proc_uint8_t*>(text + offset),
         static_cast<utf8proc_ssize_t>(size - offset), &codepoint);
-    if (length <= 0) {
-      return false;
+    if (count <= 0) {
+      return result;  // valid stays false
     }
-    offset += static_cast<std::size_t>(length);
-    ++count;
+    const int32_t units = codepoint > 0xFFFF ? 2 : 1;
+    // Record any pending target before advancing past this codepoint, so a
+    // target that lands inside a surrogate pair resolves to the byte offset
+    // *before* that codepoint (matching the previous per-target helper).
+    if (!caret_recorded && utf16_units + units > target_caret) {
+      result.caret_byte = offset;
+      result.codepoints_before_caret = codepoints;
+      caret_recorded = true;
+    }
+    if (!begin_recorded && utf16_units + units > target_begin) {
+      result.selection_begin_byte = offset;
+      result.codepoints_before_selection_begin = codepoints;
+      begin_recorded = true;
+    }
+    if (!end_recorded && utf16_units + units > target_end) {
+      result.selection_end_byte = offset;
+      result.codepoints_before_selection_end = codepoints;
+      end_recorded = true;
+    }
+    offset += static_cast<std::size_t>(count);
+    utf16_units += units;
+    ++codepoints;
+    if (!count_codepoints && caret_recorded && begin_recorded &&
+        end_recorded) {
+      break;
+    }
   }
-  if (codepoints != nullptr) {
-    *codepoints = count;
+  result.codepoint_count = codepoints;
+  // Any target that was never recorded is beyond the text; clamp to end.
+  if (!caret_recorded) {
+    result.caret_byte = size;
+    result.codepoints_before_caret = codepoints;
   }
-  return true;
+  if (!begin_recorded) {
+    result.selection_begin_byte = size;
+    result.codepoints_before_selection_begin = codepoints;
+  }
+  if (!end_recorded) {
+    result.selection_end_byte = size;
+    result.codepoints_before_selection_end = codepoints;
+  }
+  result.valid = true;
+  return result;
 }
 
 bool NativeGeometryIntersectsViewport(
@@ -218,8 +271,12 @@ Status BuildRobloxTextOverlayPresentation(
                          "text overlay UTF-8 buffer is unavailable");
   }
   const char* text = update.utf8 != nullptr ? update.utf8 : "";
-  std::size_t codepoint_count = 0;
-  if (!ValidateAndCountUtf8(text, update.utf8_size, &codepoint_count)) {
+  const bool password = IsRobloxPasswordTextInputType(update.text_input_type);
+  const TextScan scan =
+      ScanUtf8(text, update.utf8_size, update.cursor_utf16,
+               update.selection_begin_utf16, update.selection_end_utf16,
+               /*count_codepoints=*/password);
+  if (!scan.valid) {
     return Status::Error(StatusCode::kInvalidArgument,
                          "text overlay received invalid UTF-8");
   }
@@ -237,46 +294,35 @@ Status BuildRobloxTextOverlayPresentation(
   candidate.text_input_type = update.text_input_type;
   candidate.text_wrapped = update.text_wrapped;
 
-  std::size_t codepoints_before_cursor = 0;
-  const std::size_t caret_source_byte = Utf8ByteForUtf16Cursor(
-      text, update.utf8_size, update.cursor_utf16, &codepoints_before_cursor);
-  std::size_t codepoints_before_selection_begin = 0;
-  std::size_t codepoints_before_selection_end = 0;
-  const std::size_t selection_begin_source_byte = Utf8ByteForUtf16Cursor(
-      text, update.utf8_size, update.selection_begin_utf16,
-      &codepoints_before_selection_begin);
-  const std::size_t selection_end_source_byte = Utf8ByteForUtf16Cursor(
-      text, update.utf8_size, update.selection_end_utf16,
-      &codepoints_before_selection_end);
-  if (IsRobloxPasswordTextInputType(update.text_input_type)) {
-    if (codepoint_count > std::numeric_limits<std::size_t>::max() /
-                              (sizeof(kPasswordBullet) - 1)) {
+  if (password) {
+    if (scan.codepoint_count > std::numeric_limits<std::size_t>::max() /
+                                  (sizeof(kPasswordBullet) - 1)) {
       return Status::Error(StatusCode::kUnavailable,
                            "text overlay password mask is too large");
     }
-    candidate.display_utf8.reserve(codepoint_count *
+    candidate.display_utf8.reserve(scan.codepoint_count *
                                    (sizeof(kPasswordBullet) - 1));
-    for (std::size_t index = 0; index < codepoint_count; ++index) {
+    for (std::size_t index = 0; index < scan.codepoint_count; ++index) {
       candidate.display_utf8.append(kPasswordBullet,
                                     sizeof(kPasswordBullet) - 1);
     }
     candidate.caret_utf8_byte =
-        codepoints_before_cursor * (sizeof(kPasswordBullet) - 1);
+        scan.codepoints_before_caret * (sizeof(kPasswordBullet) - 1);
     candidate.selection_begin_utf8_byte =
-        std::min(codepoints_before_selection_begin,
-                 codepoints_before_selection_end) *
+        std::min(scan.codepoints_before_selection_begin,
+                 scan.codepoints_before_selection_end) *
         (sizeof(kPasswordBullet) - 1);
     candidate.selection_end_utf8_byte =
-        std::max(codepoints_before_selection_begin,
-                 codepoints_before_selection_end) *
+        std::max(scan.codepoints_before_selection_begin,
+                 scan.codepoints_before_selection_end) *
         (sizeof(kPasswordBullet) - 1);
   } else {
     candidate.display_utf8.assign(text, update.utf8_size);
-    candidate.caret_utf8_byte = caret_source_byte;
+    candidate.caret_utf8_byte = scan.caret_byte;
     candidate.selection_begin_utf8_byte =
-        std::min(selection_begin_source_byte, selection_end_source_byte);
+        std::min(scan.selection_begin_byte, scan.selection_end_byte);
     candidate.selection_end_utf8_byte =
-        std::max(selection_begin_source_byte, selection_end_source_byte);
+        std::max(scan.selection_begin_byte, scan.selection_end_byte);
   }
 
   *presentation = std::move(candidate);

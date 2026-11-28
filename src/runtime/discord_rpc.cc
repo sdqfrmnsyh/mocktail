@@ -36,6 +36,10 @@ constexpr std::size_t kMaximumDiscordFrameBytes = 1024U * 1024U;
 constexpr std::size_t kMaximumRobloxApiBytes = 512U * 1024U;
 constexpr std::size_t kDiscordWorkerStackBytes = 16U * 1024U * 1024U;
 constexpr std::chrono::milliseconds kReconnectDelay{5000};
+// Cap the exponential backoff so a long-lived session does not keep waking
+// up once per minute forever while Discord is closed. 30s is the same order
+// as Discord's own reconnect cadence for its desktop gateway.
+constexpr std::chrono::milliseconds kMaxReconnectDelay{30000};
 constexpr std::chrono::seconds kDiscordActivityRateWindow{20};
 constexpr std::size_t kDiscordActivityRateLimit = 5;
 constexpr std::chrono::seconds kPlaceMetadataRetryBase{10};
@@ -726,6 +730,12 @@ class DiscordRpcSession::Impl final {
     uint64_t published_revision = 0;
     uint64_t nonce = 1;
     std::deque<std::chrono::steady_clock::time_point> activity_updates;
+    // Exponential backoff when Discord Desktop is not running. Most users
+    // leave Discord closed for most of a session; retrying at 5s forever
+    // would cost ~720 wakeups/hour for no user-visible benefit. Growing to
+    // 30s reduces that to ~120/hour while still reconnecting within a
+    // reasonable window when Discord is launched mid-session.
+    std::chrono::milliseconds reconnect_delay = kReconnectDelay;
     while (!IsStopping()) {
       Desired desired = Snapshot();
       std::string place_name;
@@ -751,13 +761,17 @@ class DiscordRpcSession::Impl final {
             (void)close(descriptor);
             descriptor = -1;
           }
-          if (!WaitForChange(desired.revision, kReconnectDelay)) {
+          if (!WaitForChange(desired.revision, reconnect_delay)) {
             break;
           }
+          reconnect_delay = std::min(reconnect_delay * 2, kMaxReconnectDelay);
           continue;
         }
         std::fprintf(stderr, "  [discord-rpc] connected to Discord Desktop\n");
         published_revision = 0;
+        // Reset the backoff so a transient Discord restart during a session
+        // reconnects quickly on the next failure.
+        reconnect_delay = kReconnectDelay;
       }
       const bool wait_for_place_metadata =
           (desired.phase == RobloxExperiencePresencePhase::kJoining ||

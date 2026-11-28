@@ -1,11 +1,8 @@
 #include "window/window_pointer_capture_owner.h"
 
-#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_video.h>
 
-#include <algorithm>
-#include <cmath>
 #include <cstdio>
 
 namespace mocktail {
@@ -56,7 +53,7 @@ void WindowPointerCaptureOwner::ClearQuery() {
 
 bool WindowPointerCaptureOwner::Pump(bool text_input_active) {
   if (!focused_) {
-    return Apply(false, true, PointerReleasePosition::kUnchanged);
+    return Apply(false, true);
   }
   MouseLockQueryCallback callback = nullptr;
   void* context = nullptr;
@@ -92,46 +89,35 @@ bool WindowPointerCaptureOwner::Pump(bool text_input_active) {
     condition_.notify_all();
   }
   const bool native_lock_active = query_ok && locked_center;
+  native_lock_observed_ = native_lock_active;
+  if (wait_for_native_unlock_after_right_drag_ && !native_lock_active) {
+    wait_for_native_unlock_after_right_drag_ = false;
+  }
+  const bool client_active = query_ok;
+  const bool native_capture_active = client_active && native_lock_active;
+  const bool right_drag_active = right_button_held_;
   // Roblox can keep Shift Lock active while chat has text focus. Honor that
   // native lock so camera motion stays relative and cannot leave the window.
   // Text editing only suppresses the host's fallback RMB camera capture.
-  const bool right_drag_active = right_button_held_ && !text_input_active;
-  const bool capture_requested = native_lock_active || right_drag_active;
-  if (!captured_ && capture_requested) {
-    release_position_ = right_drag_active
-                            ? PointerReleasePosition::kDragStart
-                            : PointerReleasePosition::kWindowCenter;
-  } else if (native_lock_active && !right_button_held_ &&
-             shift_key_pressed_during_right_drag_) {
-    // Shift Lock took over the drag. An ordinary drag can also leave the
-    // native query locked for one more pump after button-up.
-    release_position_ = PointerReleasePosition::kWindowCenter;
-  }
+  const bool capture_requested =
+      native_capture_active || (right_drag_active && !text_input_active);
   // When capture is released, Roblox still draws its own cursor.
   // Show the system pointer only when the native client cannot provide one.
-  const bool cursor_visible = !query_ok && !capture_requested;
-  return Apply(capture_requested, cursor_visible, release_position_);
+  const bool cursor_visible = !client_active && !capture_requested;
+  return Apply(capture_requested, cursor_visible);
 }
 
-bool WindowPointerCaptureOwner::OnRightButton(
-    bool pressed, bool text_input_active,
-    std::optional<PointerPosition> position) {
+bool WindowPointerCaptureOwner::OnRightButton(bool pressed,
+                                              bool text_input_active) {
   if (pressed) {
     focused_ = true;
-    if (!right_button_held_ && !captured_) right_drag_anchor_ = position;
   }
   right_button_held_ = pressed;
-  const bool applied = Pump(text_input_active);
-  if (!pressed) {
-    right_drag_anchor_.reset();
-    shift_key_pressed_during_right_drag_ = false;
-  }
-  return applied;
+  return Pump(text_input_active);
 }
 
 bool WindowPointerCaptureOwner::OnShiftKeyPressed(bool text_input_active) {
   focused_ = true;
-  if (right_button_held_) shift_key_pressed_during_right_drag_ = true;
   return Pump(text_input_active);
 }
 
@@ -152,19 +138,28 @@ bool WindowPointerCaptureOwner::OnFocusGained(bool text_input_active) {
 bool WindowPointerCaptureOwner::OnFocusLost() {
   focused_ = false;
   right_button_held_ = false;
-  right_drag_anchor_.reset();
+  native_lock_observed_ = false;
+  native_lock_was_active_before_right_drag_ = false;
   shift_key_pressed_during_right_drag_ = false;
-  return Apply(false, true, PointerReleasePosition::kUnchanged);
+  wait_for_native_unlock_after_right_drag_ = false;
+  discard_next_motion_after_right_drag_ = false;
+  return Apply(false, true);
 }
 
 bool WindowPointerCaptureOwner::Shutdown() {
   ClearQuery();
-  return OnFocusLost();
+  focused_ = false;
+  right_button_held_ = false;
+  native_lock_observed_ = false;
+  native_lock_was_active_before_right_drag_ = false;
+  shift_key_pressed_during_right_drag_ = false;
+  wait_for_native_unlock_after_right_drag_ = false;
+  discard_next_motion_after_right_drag_ = false;
+  return Apply(false, true);
 }
 
-bool WindowPointerCaptureOwner::Apply(
-    bool capture, bool cursor_visible, PointerReleasePosition release_position) {
-  if (state_valid_ && capture == captured_ && cursor_visible == cursor_visible_) {
+bool WindowPointerCaptureOwner::Apply(bool capture, bool cursor_visible) {
+  if (capture == captured_ && cursor_visible == cursor_visible_) {
     return true;
   }
   if (backend_ == nullptr) {
@@ -172,9 +167,7 @@ bool WindowPointerCaptureOwner::Apply(
     cursor_visible_ = true;
     return !capture && cursor_visible;
   }
-  if (backend_->Apply(
-          {capture, cursor_visible, right_drag_anchor_, release_position})) {
-    state_valid_ = true;
+  if (backend_->Apply(capture, cursor_visible)) {
     const bool capture_changed = capture != captured_;
     const bool cursor_changed = cursor_visible != cursor_visible_;
     captured_ = capture;
@@ -190,62 +183,42 @@ bool WindowPointerCaptureOwner::Apply(
     }
     return true;
   }
-  state_valid_ = backend_->Apply({});
+  backend_->Apply(false, true);
   captured_ = false;
   cursor_visible_ = true;
   return false;
 }
 
-bool SdlPointerCaptureBackend::Apply(const PointerCaptureRequest& request) {
+bool SdlPointerCaptureBackend::Apply(bool relative_mode, bool cursor_visible) {
   auto* window = static_cast<SDL_Window*>(window_);
   if (window == nullptr) {
     return false;
   }
 
-  if (request.relative_mode && !relative_mode_) {
-    if (!SDL_SetWindowMouseGrab(window, true)) {
-      return false;
-    }
-    if (request.release_position == PointerReleasePosition::kDragStart) {
-      drag_start_ = request.anchor;
-      if (!drag_start_) {
-        drag_start_.emplace();
-        SDL_GetMouseState(&drag_start_->x, &drag_start_->y);
-      }
-    }
+  if (relative_mode && !relative_mode_) {
+    SDL_GetMouseState(&capture_anchor_x_, &capture_anchor_y_);
+    capture_anchor_valid_ = true;
+    SDL_SetWindowMouseGrab(window, true);
   }
-  if (!request.relative_mode && relative_mode_ &&
-      request.release_position != PointerReleasePosition::kUnchanged &&
-      SDL_GetKeyboardFocus() == window) {
-    // Set SDL's absolute position before unlocking so the next button event
-    // agrees with the cursor that Roblox draws.
-    int width = 0;
-    int height = 0;
-    if (SDL_GetWindowSize(window, &width, &height) && width > 0 && height > 0) {
-      if (request.release_position == PointerReleasePosition::kWindowCenter) {
-        SDL_WarpMouseInWindow(window, width / 2.0f, height / 2.0f);
-      } else if (drag_start_ && std::isfinite(drag_start_->x) &&
-                 std::isfinite(drag_start_->y)) {
-        const float x = std::clamp(drag_start_->x, 0.0f, width - 1.0f);
-        const float y = std::clamp(drag_start_->y, 0.0f, height - 1.0f);
-        SDL_WarpMouseInWindow(window, x, y);
-      }
-    }
+  if (!relative_mode && relative_mode_ && capture_anchor_valid_) {
+    // SDL requires the warp before relative mode is disabled. This preserves
+    // the desktop pointer position across Roblox's transient RMB camera drag.
+    SDL_WarpMouseInWindow(window, capture_anchor_x_, capture_anchor_y_);
+    SDL_SetWindowMouseGrab(window, false);
   }
-  if (request.relative_mode != relative_mode_ &&
-      !SDL_SetWindowRelativeMouseMode(window, request.relative_mode)) {
-    if (request.relative_mode) {
-      drag_start_.reset();
+  if (relative_mode != relative_mode_ &&
+      !SDL_SetWindowRelativeMouseMode(window, relative_mode)) {
+    if (relative_mode) {
+      capture_anchor_valid_ = false;
       SDL_SetWindowMouseGrab(window, false);
     }
     return false;
   }
-  relative_mode_ = request.relative_mode;
+  relative_mode_ = relative_mode;
   if (!relative_mode_) {
-    drag_start_.reset();
+    capture_anchor_valid_ = false;
   }
-  if (!request.relative_mode && !SDL_SetWindowMouseGrab(window, false)) return false;
-  return request.cursor_visible ? SDL_ShowCursor() : SDL_HideCursor();
+  return cursor_visible ? SDL_ShowCursor() : SDL_HideCursor();
 }
 
 }  // namespace window

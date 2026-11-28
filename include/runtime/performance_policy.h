@@ -49,6 +49,10 @@ PerformancePolicy ParsePerformancePolicy(
 // Respects CPU affinity and falls back to the available logical count.
 int DetectAvailablePhysicalCoreCount();
 
+// Resolves `auto` against the detected core count: 2-core/2-thread hosts use
+// latency mode, everything else stays on the caller's explicit policy.
+PhysicsWorkerMode ResolvePhysicsWorkerMode(const PerformancePolicy& policy);
+
 // Disabled policy preserves overrides; conflicting values fail.
 bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
                                              std::string_view base_json,

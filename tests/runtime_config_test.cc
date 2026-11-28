@@ -63,7 +63,7 @@ TEST(RuntimeConfigTest, UsesSupportedDefaults) {
   EXPECT_EQ(config.performance().game_mode, GameModePolicy::kAuto);
   EXPECT_TRUE(config.performance().game_mode_valid);
   EXPECT_EQ(config.performance().physics_worker_mode,
-            PhysicsWorkerMode::kThroughput);
+            PhysicsWorkerMode::kAuto);
   EXPECT_TRUE(config.performance().physics_worker_mode_valid);
   EXPECT_EQ(config.audio_output_device(), "default");
   EXPECT_TRUE(config.audio_output_device_valid());

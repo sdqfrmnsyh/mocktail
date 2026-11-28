@@ -109,7 +109,7 @@ TEST(RuntimeConfigBootstrapTest, CreatesCompletePrivateFirstRunFile) {
   EXPECT_EQ(loaded.config.performance().memory_limit_mb, 0U);
   EXPECT_EQ(loaded.config.performance().game_mode, GameModePolicy::kAuto);
   EXPECT_EQ(loaded.config.performance().physics_worker_mode,
-            PhysicsWorkerMode::kThroughput);
+            PhysicsWorkerMode::kAuto);
   EXPECT_EQ(loaded.config.audio_output_device(), "default");
   EXPECT_EQ(loaded.config.audio_input_device(), "default");
   EXPECT_FALSE(loaded.config.input_capabilities().touch_enabled);
@@ -144,8 +144,12 @@ TEST(RuntimeConfigBootstrapTest,
            "off.\n  # vsync: off",
            "# physical CPU core. A place's Lua/main thread can still remain "
            "serial.\n  multithreaded_rendering: false",
-           "# sizes and coalesces midphase work. Supported: auto, latency, "
-           "throughput.\n  physics_worker_mode: throughput",
+           "\n  # String (default: auto): `auto` behaves like `latency` on "
+           "2-core/2-thread\n  # hosts and like `throughput` elsewhere. "
+           "`throughput` makes every physical\n  # core available to Roblox "
+           "worker pools; `latency` preserves Roblox-managed\n  # pool sizes "
+           "and coalesces midphase work. Supported: auto, latency,\n  # "
+           "throughput.\n  physics_worker_mode: auto",
            "# Integer MiB (default: 0): hard RAM cap for the Mocktail process "
            "tree.\n  # 0 disables the cap.",
            "# String (default: auto): request Feral GameMode when its host "
@@ -655,7 +659,7 @@ TEST(RuntimeConfigFileTest, ExportsPhysicsWorkerMode) {
   const RuntimeConfig default_config =
       RuntimeConfig::FromEnvironment(MapEnvironment());
   ASSERT_TRUE(ExportRuntimeConfigEnvironment(default_config, &error)) << error;
-  EXPECT_STREQ(getenv("MOCKTAIL_PHYSICS_WORKER_MODE"), "throughput");
+  EXPECT_STREQ(getenv("MOCKTAIL_PHYSICS_WORKER_MODE"), "auto");
   unsetenv("MOCKTAIL_PHYSICS_WORKER_MODE");
 }
 

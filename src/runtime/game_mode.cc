@@ -6,6 +6,7 @@
 #endif
 
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -54,6 +55,57 @@ void* OpenClientLibrary(const char* name) {
 #else
   return dlopen(name, RTLD_NOW | RTLD_LOCAL);
 #endif
+}
+
+// The libgamemode client library is small but dlmopen(LM_ID_NEWLM) has a
+// real setup cost (allocates and wires a new link-map namespace, re-resolves
+// all of libdbus and its dependencies). The library's D-Bus connection state
+// also lives in the loaded image, so opening it once per process lets short
+// Start()/Stop() cycles reuse the warm daemon connection instead of paying
+// that setup cost on every game session.
+//
+// The handle is intentionally never closed: glibc cannot fully reclaim a
+// new link-map namespace, and the kernel releases the library at process
+// exit. A failed load is cached as an error, so subsequent Start() calls
+// return immediately instead of re-attempting dlmopen.
+struct CachedGameModeClient {
+  void* library = nullptr;
+  GameModeClientApi api{};
+  std::string error;
+  std::once_flag init_once;
+};
+
+CachedGameModeClient& GameModeClientCache() {
+  static CachedGameModeClient cache;
+  return cache;
+}
+
+void InitializeGameModeClientCache(CachedGameModeClient* cache) {
+  void* library = OpenClientLibrary("libgamemode.so.0");
+  if (library == nullptr) {
+    library = OpenClientLibrary("libgamemode.so");
+  }
+  if (library == nullptr) {
+    const char* error = dlerror();
+    cache->error = error != nullptr ? error : "libgamemode is unavailable";
+    return;
+  }
+  GameModeClientApi api;
+  std::string error;
+  if (!ResolveFunction(library, "real_gamemode_request_start",
+                       &api.request_start, &error) ||
+      !ResolveFunction(library, "real_gamemode_request_end", &api.request_end,
+                       &error) ||
+      !ResolveFunction(library, "real_gamemode_error_string",
+                       &api.error_string, &error)) {
+    (void)dlclose(library);
+    cache->error = std::move(error);
+    return;
+  }
+  (void)ResolveFunction(library, "real_gamemode_query_status",
+                        &api.query_status, nullptr);
+  cache->library = library;
+  cache->api = api;
 }
 
 }  // namespace
@@ -126,40 +178,15 @@ GameModeSession GameModeSession::Start(GameModePolicy policy) {
     return StartBound(policy, {}, nullptr);
   }
 
-  void* library = OpenClientLibrary("libgamemode.so.0");
-  if (library == nullptr) {
-    library = OpenClientLibrary("libgamemode.so");
-  }
-  if (library == nullptr) {
+  CachedGameModeClient& cache = GameModeClientCache();
+  std::call_once(cache.init_once, &InitializeGameModeClientCache, &cache);
+  if (cache.library == nullptr) {
     GameModeSession session;
     session.state_ = GameModeSessionState::kUnavailable;
-    const char* error = dlerror();
-    session.detail_ = error != nullptr ? error : "libgamemode is unavailable";
+    session.detail_ = cache.error;
     return session;
   }
-
-  GameModeClientApi api;
-  std::string error;
-  if (!ResolveFunction(library, "real_gamemode_request_start",
-                       &api.request_start, &error) ||
-      !ResolveFunction(library, "real_gamemode_request_end", &api.request_end,
-                       &error) ||
-      !ResolveFunction(library, "real_gamemode_error_string",
-                       &api.error_string, &error)) {
-    dlclose(library);
-    GameModeSession session;
-    session.state_ = GameModeSessionState::kUnavailable;
-    session.detail_ = std::move(error);
-    return session;
-  }
-  (void)ResolveFunction(library, "real_gamemode_query_status",
-                        &api.query_status, nullptr);
-
-  GameModeSession session = StartBound(policy, api, library);
-  if (!session.owns_request_) {
-    session.CloseLibrary();
-  }
-  return session;
+  return StartBound(policy, cache.api, cache.library);
 }
 
 GameModeSession GameModeSession::StartWithClientForTesting(
@@ -175,7 +202,10 @@ GameModeSession GameModeSession::StartBound(GameModePolicy policy,
     return session;
   }
   session.api_ = api;
-  session.library_handle_ = library_handle;
+  // The library handle is owned by GameModeClientCache for the lifetime of
+  // the process; sessions only borrow its already-resolved symbols.
+  session.library_handle_ = nullptr;
+  (void)library_handle;
   if (api.request_start == nullptr || api.request_end == nullptr) {
     session.state_ = GameModeSessionState::kUnavailable;
     session.detail_ = "libgamemode client entry points are unavailable";
@@ -218,10 +248,11 @@ Status GameModeSession::Stop() {
 }
 
 void GameModeSession::CloseLibrary() {
-  if (library_handle_ != nullptr) {
-    dlclose(library_handle_);
-    library_handle_ = nullptr;
-  }
+  // The library handle lives in GameModeClientCache and must never be
+  // unloaded by a session: a subsequent Start() would otherwise have to
+  // re-dlmopen and rebuild the new link-map namespace. The kernel releases
+  // the library when the process exits.
+  library_handle_ = nullptr;
 }
 
 }  // namespace runtime

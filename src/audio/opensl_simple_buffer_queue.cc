@@ -317,7 +317,7 @@ struct OpenSlSimpleBufferQueueAdapter::State
     }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
     const int result = pthread_create(&callback_thread, &attr,
                                       &State::CallbackThreadMain, state_holder);
     pthread_attr_destroy(&attr);

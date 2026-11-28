@@ -97,18 +97,17 @@ struct RobloxMessageBusRequestBridge::State {
                  state->methods[endpoint->method].c_str(), response.outcome,
                  id ? "async" : "legacy");
     LocalString body(env, response.json.c_str());
-    LocalString telemetry(env, "{}");
     LocalString method(env, state->methods[endpoint->method].c_str());
     const Status allocated = CheckJni(env);
-    if (!body.value || !telemetry.value || !method.value || !allocated.ok()) {
+    if (!body.value || !method.value || !allocated.ok()) {
       std::fprintf(stderr, "  [messagebus] response allocation failed\n");
       return;
     }
-    // The APK publishes the legacy response even for the newer async API,
-    // then resolves the individual request by its opaque response ID.
+    // Telemetry dikirimkan sebagai null (tidak ada telemetry) untuk
+    // mematikan semua pelaporan telemetry melalui message bus.
     state->symbols.publish_response(env, state->bus, state->protocol,
                                     method.value, body.value, response.code,
-                                    telemetry.value);
+                                    nullptr);
     const Status published = CheckJni(env);
     if (id) {
       state->symbols.call_response_handler(env, state->bus, id, body.value);

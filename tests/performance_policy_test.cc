@@ -216,6 +216,34 @@ TEST(PerformancePolicyTest, LatencyModePreservesRobloxManagedWorkerPools) {
   EXPECT_FALSE(parsed.contains("FIntOcclusionWorkerThreadCount"));
 }
 
+TEST(PerformancePolicyTest, AutoPhysicsModeAvoidsPoolChurnOnTwoCoreHosts) {
+  // `auto` on a 2-core/2-thread host must not try to wake a worker per core,
+  // but it must also not change Roblox-managed pools on larger hosts.
+  PerformancePolicy low_end;
+  low_end.physics_worker_mode = PhysicsWorkerMode::kAuto;
+  low_end.physical_core_count = 2;
+  std::string merged;
+  std::string error;
+  ASSERT_TRUE(
+      MergePerformanceClientSettingsOverrides(low_end, "{}", &merged, &error))
+      << error;
+  const auto low_end_json = nlohmann::json::parse(merged);
+  EXPECT_EQ(low_end_json.at("DFIntSimMidPhaseContactPipelineBatchSize"), "128");
+  EXPECT_FALSE(low_end_json.contains("FIntTaskSchedulerAutoThreadLimit"));
+
+  PerformancePolicy desktop = low_end;
+  desktop.physical_core_count = 8;
+  merged.clear();
+  error.clear();
+  ASSERT_TRUE(
+      MergePerformanceClientSettingsOverrides(desktop, "{}", &merged, &error))
+      << error;
+  const auto desktop_json = nlohmann::json::parse(merged);
+  EXPECT_FALSE(
+      desktop_json.contains("DFIntSimMidPhaseContactPipelineBatchSize"));
+  EXPECT_FALSE(desktop_json.contains("FIntTaskSchedulerAutoThreadLimit"));
+}
+
 TEST(PerformancePolicyTest, ThroughputModeUsesEveryPhysicalCore) {
   PerformancePolicy policy =
       ParsePerformancePolicy("false", "0", "auto", "throughput");

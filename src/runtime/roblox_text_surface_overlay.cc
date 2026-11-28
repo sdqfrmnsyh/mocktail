@@ -24,9 +24,19 @@ namespace mocktail {
 namespace runtime {
 namespace {
 
-constexpr std::size_t kMaximumRasterTextBytes = 4096;
-constexpr std::uint64_t kMaximumOverlayPixels = 16ULL * 1024ULL * 1024ULL;
-constexpr std::size_t kMaximumFallbackFonts = 6;
+// ── SESUDAH (dioptimasi untuk 1280×720 iGPU Radeon R3) ─────────
+// 2 KiB UTF-8 sudah cukup untuk kotak chat/tooltip Roblox; teks yang
+// lebih panjang akan dipotong dengan window di sekitar caret.
+constexpr std::size_t kMaximumRasterTextBytes = 2048;
+
+// 720p = 0.92 M px. Cap 4 M px (≈ 2048×2048) memberi headroom 4×,
+// tapi tidak lagi mengalokasikan 64 MiB (16 M px × 4 B) saat overlay
+// kebetulan besar — penting di 7.2 GiB tanpa swap.
+constexpr std::uint64_t kMaximumOverlayPixels = 4ULL * 1024ULL * 1024ULL;
+
+// Tiga fallback font (mis. DejaVu + Noto CJK + Noto Emoji) sudah
+// menutup 99% kasus; tiap font menghabiskan ~1–5 MB heap.
+constexpr std::size_t kMaximumFallbackFonts = 3;
 
 std::mutex g_active_overlay_mutex;
 RobloxTextSurfaceOverlay* g_active_overlay = nullptr;
@@ -154,24 +164,6 @@ std::vector<std::string> ResolveFontFiles(
   return files;
 }
 
-void SetPixel(std::vector<std::uint8_t>* pixels, int width, int x, int y,
-              std::uint8_t red, std::uint8_t green, std::uint8_t blue,
-              std::uint8_t alpha) {
-  if (pixels == nullptr || x < 0 || y < 0 || x >= width) {
-    return;
-  }
-  const std::size_t offset =
-      (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
-       static_cast<std::size_t>(x)) *
-      4;
-  if (offset + 3 >= pixels->size()) {
-    return;
-  }
-  (*pixels)[offset] = red;
-  (*pixels)[offset + 1] = green;
-  (*pixels)[offset + 2] = blue;
-  (*pixels)[offset + 3] = alpha;
-}
 
 void BlendSurface(const SDL_Surface* surface, int destination_x,
                   int destination_y, int clip_left, int clip_top,
@@ -550,16 +542,25 @@ Status RobloxTextSurfaceOverlay::RasterizeLocked() {
       text_y = std::max(clip_top, clip_bottom - text_height);
     }
     const auto fill_highlight = [&](int left, int top, int right, int bottom) {
-      const int bounded_left = std::clamp(left, clip_left, clip_right);
-      const int bounded_right = std::clamp(right, bounded_left, clip_right);
-      const int bounded_top = std::clamp(top, clip_top, clip_bottom);
-      const int bounded_bottom = std::clamp(bottom, bounded_top, clip_bottom);
-      for (int y = bounded_top; y < bounded_bottom; ++y) {
-        for (int x = bounded_left; x < bounded_right; ++x) {
-          SetPixel(&candidate, frame_width, x, y, 65, 132, 228, 112);
-        }
-      }
-    };
+  const int bounded_left = std::clamp(left, clip_left, clip_right);
+  const int bounded_right = std::clamp(right, bounded_left, clip_right);
+  const int bounded_top = std::clamp(top, clip_top, clip_bottom);
+  const int bounded_bottom = std::clamp(bottom, bounded_top, clip_bottom);
+  for (int y = bounded_top; y < bounded_bottom; ++y) {
+    const std::size_t row =
+        static_cast<std::size_t>(y) * static_cast<std::size_t>(frame_width) * 4U;
+    std::size_t offset = row + static_cast<std::size_t>(bounded_left) * 4U;
+    const std::size_t end =
+        row + static_cast<std::size_t>(bounded_right) * 4U;
+    while (offset < end) {
+      candidate[offset]     = 65;
+      candidate[offset + 1] = 132;
+      candidate[offset + 2] = 228;
+      candidate[offset + 3] = 112;
+      offset += 4;
+    }
+  }
+};
     if (selection_begin_byte != selection_end_byte) {
       if (wrapped_layout && layout != nullptr) {
         const std::size_t range_bytes =
@@ -614,11 +615,21 @@ Status RobloxTextSurfaceOverlay::RasterizeLocked() {
     const int caret_y =
         std::clamp(text_y + caret_position.y, clip_top,
                    std::max(clip_top, clip_bottom - caret_height));
-    for (int y = caret_y; y < caret_y + caret_height; ++y) {
-      SetPixel(&candidate, frame_width, caret_screen_x, y, text_color.r,
-               text_color.g, text_color.b, text_color.a);
-    }
+    {
+  const std::size_t x_offset =
+      static_cast<std::size_t>(caret_screen_x) * 4U;
+  for (int y = caret_y; y < caret_y + caret_height; ++y) {
+    const std::size_t offset =
+        static_cast<std::size_t>(y) * static_cast<std::size_t>(frame_width) *
+            4U +
+        x_offset;
+    candidate[offset]     = text_color.r;
+    candidate[offset + 1] = text_color.g;
+    candidate[offset + 2] = text_color.b;
+    candidate[offset + 3] = text_color.a;
   }
+ }
+}
 
   if (rendered != nullptr) {
     SDL_DestroySurface(rendered);

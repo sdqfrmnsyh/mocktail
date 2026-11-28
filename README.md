@@ -182,6 +182,15 @@ make build
 ./build/mocktail
 ```
 
+For a binary tuned to the machine doing the build, use `make native`
+(`-march=native` plus LTO). It runs faster but only on the same CPU family, so
+do not redistribute it. `make build NATIVE=1` and `scripts/build.sh --native`
+do the same without LTO.
+
+To build every package format locally, run `make packages` (or
+`scripts/build_all_packages.sh --portable` for CPU-independent packages). It
+writes DEB, RPM, pacman, AppImage, and Flatpak artifacts to `dist/`.
+
 ## Known limitations
 
 Mocktail does not currently work with `hardened_malloc`. Using
