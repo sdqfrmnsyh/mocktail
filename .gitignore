@@ -3,6 +3,8 @@
 /build_*/
 /build-flatpak/
 /build-anylinux*/
+/build-package/
+*.pkg.tar.zst
 /.flatpak-builder/
 /cmake-build-*/
 /out/
