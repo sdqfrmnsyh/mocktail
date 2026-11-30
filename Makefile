@@ -48,7 +48,6 @@ build: ## Build the dynamic Release runtime in build/
 	$(call build_native_runtime,$(BUILD_TYPE),OFF)
 
 native: NATIVE=1 ## Build a host-tuned Release runtime (NATIVE=1)
-native: LTO=1 ## Also enable link-time optimization
 native: build
 
 release: ## Build AppImage (LIBC=auto|glibc|musl MODE=standalone|thin)

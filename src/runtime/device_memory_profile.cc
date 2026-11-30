@@ -8,7 +8,7 @@ namespace runtime {
 namespace {
 
 constexpr std::uint64_t kMebibyte = 1024U * 1024U;
-constexpr std::uint64_t kMinimumNormalRamBytes = 2048U * kMebibyte;
+constexpr std::uint64_t kMinimumNormalRamBytes = 4096U * kMebibyte;
 
 }  // namespace
 
@@ -27,11 +27,11 @@ DeviceMemoryProfile BuildDeviceMemoryProfile(std::uint64_t host_memory_bytes) {
       host_memory_bytes / kMebibyte,
       static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())));
   if (host_memory_bytes < 8ULL * 1024ULL * 1024ULL * 1024ULL) {
-    profile.memory_class_mb = 8;
-    profile.large_memory_class_mb = 8;
+    profile.memory_class_mb = 4;
+    profile.large_memory_class_mb = 4;
   } else {
-    profile.memory_class_mb = 8;
-    profile.large_memory_class_mb = 8;
+    profile.memory_class_mb = 4;
+    profile.large_memory_class_mb = 4;
   }
   return profile;
 }

@@ -365,15 +365,14 @@ bool ApplyGraphicsLaunchPolicy(const RuntimeConfig& config,
 
   if (!SetValue("MOCKTAIL_DISABLE_MSAA", "1", error) ||
       !SetValue("MOCKTAIL_TEXTURE_QUALITY", "low", error) ||
-      !SetValue("MOCKTAIL_RENDER_SCALE", "0.1", error)) {
+      !SetValue("MOCKTAIL_RENDER_SCALE", "0.05", error)) {
     return false;
   }
 
-  if (!SetValue("DFIntDebugFRMQualityLevelOverride", "0", error) ||
+  if (!SetValue("DFIntDebugFRMQualityLevelOverride", "1", error) ||
       !SetValue("DFFlagTextureQualityOverrideEnabled", "true", error) ||
       !SetValue("DFIntTextureQualityOverride", "0", error) ||
-      !SetValue("FIntDebugForceMSAASamples", "0", error) ||
-      !SetValue("DFFlagDebugPauseVoxelizer", "false", error) ||
+      !SetValue("FIntDebugForceMSAASamples", "1", error) ||
       !SetValue("FFlagDebugSkyGray", "true", error) ||
       !SetValue("FIntFRMMaxGrassDistance", "0", error) ||
       !SetValue("FIntFRMMinGrassDistance", "0", error) ||

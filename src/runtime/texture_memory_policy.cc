@@ -14,8 +14,8 @@ namespace {
 
 constexpr std::uint64_t kMebibyte = 1024U * 1024U;
 constexpr std::uint64_t kMinimumHostMemoryBytes = 4096U * kMebibyte;
-constexpr std::uint64_t kMinimumBudgetBytes = 8U * kMebibyte;
-constexpr std::uint64_t kMaximumBudgetBytes = 16U * kMebibyte;
+constexpr std::uint64_t kMinimumBudgetBytes = 4U * kMebibyte;
+constexpr std::uint64_t kMaximumBudgetBytes = 8U * kMebibyte;
 constexpr std::string_view kVideoMemoryOverride =
     "FIntRenderForceVideoMemorySize";
 
