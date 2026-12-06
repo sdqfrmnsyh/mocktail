@@ -1,6 +1,7 @@
 #include "runtime/performance_policy.h"
 
 #include <sched.h>
+#include <cstdio>
 
 #define JSON_NOEXCEPTION 1
 #include <algorithm>
@@ -245,7 +246,14 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
                                error](const auto& settings) -> bool {
     for (const ClientSetting& setting : settings) {
       if (!SetCompatibleValue(&overrides, setting, error)) {
-        return false;
+        // Conflict: a user-supplied fflags.json value takes precedence over the
+        // performance-policy default. Log a warning and keep the existing value
+        // rather than crashing startup. This lets low-end hosts use e.g.
+        // physics_worker_mode=throughput together with a custom fflags.json.
+        std::fprintf(stderr,
+                     "[runtime] warning: performance policy setting '%s' "
+                     "conflicts with existing value; keeping existing value\n",
+                     std::string(setting.name).c_str());
       }
     }
     return true;
