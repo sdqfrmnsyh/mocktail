@@ -294,6 +294,13 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
     if (!apply_settings(physics_settings)) {
       return false;
     }
+    // Cap scheduler FPS on dual-core hosts in throughput mode to prevent
+    // 100% CPU usage. Only applies when the user hasn't already set a
+    // frame-rate limit via MOCKTAIL_FRAME_RATE_LIMIT.
+    if (policy.physical_core_count <= 2 &&
+        !overrides.contains("DFIntTaskSchedulerTargetFps")) {
+      overrides["DFIntTaskSchedulerTargetFps"] = "30";
+    }
   } else if (policy.multithreaded_rendering &&
              physics_mode != PhysicsWorkerMode::kLatency) {
     const std::string workers = std::to_string(render_worker_count);
