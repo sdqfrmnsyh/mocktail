@@ -166,7 +166,15 @@ std::string_view PhysicsWorkerModeName(PhysicsWorkerMode mode) {
 }
 
 int CalculateThroughputWorkerCount(int available_physical_cores) {
-  return std::max(1, available_physical_cores);
+  // On low-end hosts (2 physical cores or fewer), reserve at least one core
+  // for the main thread, rendering, and SDL event loop. Using every core for
+  // physics workers causes scheduler contention that prevents Roblox from
+  // starting or makes it freeze immediately after the window opens.
+  if (available_physical_cores <= 2) {
+    return 1;
+  }
+  // On hosts with more cores, leave one core free for the main thread.
+  return available_physical_cores - 1;
 }
 
 PerformancePolicy ParsePerformancePolicy(
@@ -245,8 +253,9 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
   const bool throughput_mode =
       physics_mode == PhysicsWorkerMode::kThroughput;
   if (physics_mode == PhysicsWorkerMode::kLatency) {
+    // FIXED VALUE: 64 for Celeron N4020
     const std::array<ClientSetting, 1> physics_settings = {{
-        {"DFIntSimMidPhaseContactPipelineBatchSize", "128"},
+        {"DFIntSimMidPhaseContactPipelineBatchSize", "64"},
     }};
     if (!apply_settings(physics_settings)) {
       return false;
@@ -267,11 +276,12 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
     const std::string workers = std::to_string(render_worker_count);
     const std::string async_minimum =
         std::to_string(std::min(render_worker_count, kMaximumAsyncMinimum));
+    // FIXED VALUE: 64 for Celeron N4020
     const std::array<ClientSetting, 4> physics_settings = {{
         {"FIntTaskSchedulerThreadMin", "0"},
         {"FIntTaskSchedulerAsyncTasksMinimumThreadCount", async_minimum},
         {"FIntTaskSchedulerAutoThreadLimit", workers},
-        {"DFIntSimMidPhaseContactPipelineBatchSize", "128"},
+        {"DFIntSimMidPhaseContactPipelineBatchSize", "64"},
     }};
     if (!apply_settings(physics_settings)) {
       return false;
@@ -298,10 +308,6 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
             ? custom_quality
             : "auto";
 
-    // ForceCacheSize settings are byte counts. Let Roblox size its mesh and
-    // SLIM content caches; values like 256/128 would cap them to a few bytes.
-    // Leave MSAA selection to Roblox or explicit client-settings overrides.
-    // Forcing one sample disables anti-aliasing even at maximum quality.
     const std::array<ClientSetting, 61> rendering_settings = {{
         {"FIntSmoothClusterTaskQueueMaxParallelTasks", workers},
         {"FIntOcclusionWorkerThreadCount", occlusion_workers},
@@ -325,13 +331,13 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
         {"FFlagMeshLOD", "True"},
         {"FFlagMeshLodApplyGeomMeshOptimizer", "False"},
         {"FFlagAdaptiveMeshCacheSizeForAndroid", "True"},
-        {"FIntDefaultMeshCacheSizeMB", "64"},
-        {"FIntRenderMeshOrphanBudgetMB", "8"},
-        {"FIntTerrainGpuMeshMemoryTargetMib", "32"},
-        {"FIntAvatarMeshMemoryMax", "33554432"},
-        {"FIntSmoothTerrainPhysicsCacheSize", "32"},
-        {"FIntRenderTextureTotalBudgetMB", "128"},
-        {"FIntRenderTextureOrphanBudgetMB", "8"},
+        {"FIntDefaultMeshCacheSizeMB", "32"},
+        {"FIntRenderMeshOrphanBudgetMB", "4"},
+        {"FIntTerrainGpuMeshMemoryTargetMib", "16"},
+        {"FIntAvatarMeshMemoryMax", "8388608"},
+        {"FIntSmoothTerrainPhysicsCacheSize", "16"},
+        {"FIntRenderTextureTotalBudgetMB", "8"},
+        {"FIntRenderTextureOrphanBudgetMB", "4"},
         {"FFlagDebugTerrainVTCompressedTextures", "True"},
         {"FFlagStreamingObserverMemoryOptimization", "True"},
         {"FIntNetworkStreamingGCMaxMicroSecondLimit", "5000"},
@@ -349,7 +355,7 @@ bool MergePerformanceClientSettingsOverrides(const PerformancePolicy& policy,
         {"FIntAssetProviderAssetCacheReadThreadCount", "1"},
         {"FIntAssetProviderAssetCacheWriteThreadCount", "1"},
         {"FIntInitialAudioAssetCacheSize", "32"},
-        {"FIntAvatarTextureMemoryMax", "33554432"},
+        {"FIntAvatarTextureMemoryMax", "16777216"},
         {"FFlagEnableSLIMAvatars", "True"},
         {"FFlagEnableSlimAvatarsDefaultEnabled", "True"},
         {"FFlagLayeredClothingCacheOptimizations", "True"},
