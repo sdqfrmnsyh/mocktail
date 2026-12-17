@@ -363,24 +363,23 @@ bool ApplyGraphicsLaunchPolicy(const RuntimeConfig& config,
     }
   }
 
+  // FIXED VALUE: Render scale 0.5 for Celeron N4020
   if (!SetValue("MOCKTAIL_DISABLE_MSAA", "1", error) ||
       !SetValue("MOCKTAIL_TEXTURE_QUALITY", "low", error) ||
-      !SetValue("MOCKTAIL_RENDER_SCALE", "0.05", error)) {
+      !SetValue("MOCKTAIL_RENDER_SCALE", "0.5", error)) {
     return false;
   }
 
-  if (!SetValue("DFIntDebugFRMQualityLevelOverride", "1", error) ||
-      !SetValue("DFFlagTextureQualityOverrideEnabled", "true", error) ||
-      !SetValue("DFIntTextureQualityOverride", "0", error) ||
-      !SetValue("FIntDebugForceMSAASamples", "1", error) ||
-      !SetValue("FFlagDebugSkyGray", "true", error) ||
-      !SetValue("FIntFRMMaxGrassDistance", "0", error) ||
+  // FIXED VALUES: MSAA 0, Animasi False, tambah physics setting
+  if (!SetValue("FIntFRMMaxGrassDistance", "0", error) ||
       !SetValue("FIntFRMMinGrassDistance", "0", error) ||
-      !SetValue("FFlagDisableAnimations", "True", error) ||
+      !SetValue("FFlagDisableAnimations", "False", error) ||
       !SetValue("DFIntDebugDisablePostProcess", "1", error) ||
       !SetValue("FIntMaxConcurrentParticles", "0", error) ||
       !SetValue("FFlagDisableShadows", "True", error) ||
-      !SetValue("FIntDebugDisableBloom", "1", error)) {
+      !SetValue("FIntDebugDisableBloom", "1", error) ||
+      !SetValue("DFIntSimMidPhaseContactPipelineBatchSize", "64", error) ||
+      !SetValue("DFIntPhysicsReceiveNumParallelTasks", "2", error)) {
     return false;
   }
 

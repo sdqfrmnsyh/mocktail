@@ -75,6 +75,9 @@ bool MergeFrameRateClientSettingsOverrides(const FrameRatePolicy &policy,
   }
   if (policy.mode == FrameRateLimitMode::kUnmanaged ||
       policy.mode == FrameRateLimitMode::kDisplay) {
+    if (!SetCompatibleValue(&overrides, "DFIntTaskSchedulerTargetFps", "30", error)) {
+      return false;
+    }
     *merged_json = overrides.dump();
     return true;
   }
